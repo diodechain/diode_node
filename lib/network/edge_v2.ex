@@ -791,16 +791,20 @@ defmodule Network.EdgeV2 do
   end
 
   defp log_validation_error(state, dl, "epoch number too low") do
+    current_epoch = Enum.max(RemoteChain.recent_ticket_epochs(Ticket.chain_id(dl)))
+
     log(
       state,
-      "Ticket with low epoch #{Ticket.epoch(dl)} vs. #{RemoteChain.epoch(Ticket.chain_id(dl))}!"
+      "Ticket with low epoch #{Ticket.epoch(dl)} vs. #{current_epoch}!"
     )
   end
 
   defp log_validation_error(state, dl, "epoch number too high") do
+    current_epoch = Enum.max(RemoteChain.recent_ticket_epochs(Ticket.chain_id(dl)))
+
     log(
       state,
-      "Ticket with wrong epoch #{Ticket.epoch(dl)} vs. #{RemoteChain.epoch(Ticket.chain_id(dl))}!"
+      "Ticket with wrong epoch #{Ticket.epoch(dl)} vs. #{current_epoch}!"
     )
   end
 

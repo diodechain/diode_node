@@ -90,24 +90,36 @@ defmodule Network.TicketSubmission do
 
   @spec validate(Ticket.t(), Wallet.t()) :: :ok | {:error, String.t()}
   def validate(ticket, device_wallet) do
-    cond do
-      Ticket.epoch(ticket) + 1 < RemoteChain.epoch(Ticket.chain_id(ticket)) ->
-        {:error, "epoch number too low"}
+    valid_epochs = RemoteChain.recent_ticket_epochs(Ticket.chain_id(ticket))
 
-      Ticket.epoch(ticket) > RemoteChain.epoch(Ticket.chain_id(ticket)) ->
+    with :ok <- validate_epoch(Ticket.epoch(ticket), valid_epochs) do
+      cond do
+        Ticket.too_many_bytes?(ticket) ->
+          {:error, "too many bytes"}
+
+        Ticket.total_connections(ticket) > @max_connections ->
+          {:error, "too many connections"}
+
+        not Ticket.device_address?(ticket, device_wallet) ->
+          {:error, "signature mismatch"}
+
+        true ->
+          FleetValidation.ensure_valid(ticket)
+      end
+    end
+  end
+
+  @doc false
+  def validate_epoch(ticket_epoch, valid_epochs) do
+    cond do
+      ticket_epoch > Enum.max(valid_epochs) ->
         {:error, "epoch number too high"}
 
-      Ticket.too_many_bytes?(ticket) ->
-        {:error, "too many bytes"}
-
-      Ticket.total_connections(ticket) > @max_connections ->
-        {:error, "too many connections"}
-
-      not Ticket.device_address?(ticket, device_wallet) ->
-        {:error, "signature mismatch"}
+      ticket_epoch not in valid_epochs ->
+        {:error, "epoch number too low"}
 
       true ->
-        FleetValidation.ensure_valid(ticket)
+        :ok
     end
   end
 

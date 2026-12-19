@@ -183,6 +183,43 @@ defmodule Network.TicketSubmissionTest do
     assert {:ok, _} = Network.TicketSubmission.submit(ticket, wallet)
   end
 
+  test "validate_epoch accepts wall-clock and final epochs for frozen Moonbeam chain" do
+    now_seconds = 693 * Chains.Moonbeam.epoch_duration() + 100
+    valid_epochs = RemoteChain.recent_ticket_epochs(Chains.Moonbeam.chain_id(), 689, now_seconds)
+
+    for epoch <- [693, 692, 689, 688] do
+      assert :ok = Network.TicketSubmission.validate_epoch(epoch, valid_epochs)
+    end
+
+    assert {:error, "epoch number too high"} =
+             Network.TicketSubmission.validate_epoch(694, valid_epochs)
+
+    assert {:error, "epoch number too low"} =
+             Network.TicketSubmission.validate_epoch(691, valid_epochs)
+
+    assert {:error, "epoch number too low"} =
+             Network.TicketSubmission.validate_epoch(687, valid_epochs)
+  end
+
+  test "device_paid_bytes prefers the current wall-clock epoch ticket" do
+    wallet = clientid(1)
+    device = Wallet.address!(wallet)
+    fleet = RemoteChain.developer_fleet_address(@chain)
+    wall_epoch = TicketStore.epoch()
+    chain_epoch = RemoteChain.epoch(@chain)
+
+    old_ticket =
+      build_ticket(wallet, epoch: chain_epoch, total_bytes: 12_345, total_connections: 1)
+
+    wall_ticket =
+      build_ticket(wallet, epoch: wall_epoch, total_bytes: 99_999, total_connections: 2)
+
+    Model.Ets.put(TicketStore, {device, fleet, chain_epoch}, old_ticket)
+    Model.Ets.put(TicketStore, {device, fleet, wall_epoch}, wall_ticket)
+
+    assert TicketStore.device_paid_bytes(device, fleet) == 99_999
+  end
+
   defp build_ticket(wallet, opts) do
     fleet = Keyword.get(opts, :fleet_contract, RemoteChain.developer_fleet_address(@chain))
     epoch = opts[:epoch] || RemoteChain.epoch(@chain) - 1

@@ -57,11 +57,14 @@ defmodule TicketStore do
   end
 
   def device_paid_bytes(device, fleet) do
-    Enum.find_value(RemoteChain.chains(), fn chain ->
-      epoch = RemoteChain.epoch(chain)
-      find(device, fleet, epoch)
-    end)
-    |> case do
+    tck =
+      find(device, fleet, epoch()) ||
+        Enum.find_value(RemoteChain.chains(), fn chain ->
+          epoch = RemoteChain.epoch(chain)
+          find(device, fleet, epoch)
+        end)
+
+    case tck do
       nil -> 0
       tck -> Ticket.total_bytes(tck)
     end
@@ -214,8 +217,7 @@ defmodule TicketStore do
   end
 
   def recent_epochs(chain_id) do
-    epoch = RemoteChain.epoch(chain_id)
-    [epoch, epoch - 1]
+    RemoteChain.recent_ticket_epochs(chain_id)
   end
 
   @doc """
