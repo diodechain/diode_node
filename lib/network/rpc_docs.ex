@@ -183,7 +183,7 @@ defmodule Network.RpcDocs do
         %{
           name: "chain_id",
           type: "hex or integer",
-          doc: "Target chain id (e.g. Moonbeam `15` or `\"0xf\"`)."
+          doc: "Target chain id (e.g. Base `8453` or `\"0x2105\"`)."
         },
         %{
           name: "epoch",

@@ -74,73 +74,96 @@ defmodule Model.KademliaSql do
   end
 
   def sync_registry_nodes(addresses \\ nil) do
-    addresses =
+    {addresses, preserve_on_empty?} =
       case addresses do
         nil ->
           case Contract.NodeRegistry.nodes_above(Shell.ether(1)) do
             {:error, reason} ->
               Logger.error("Node registry sync failed: #{inspect(reason)}")
-              :error
+              {:error, true}
+
+            [] ->
+              Logger.warning(
+                "Node registry returned no nodes above 1 DIODE; preserving existing p2p_nodes"
+              )
+
+              {[], true}
 
             list when is_list(list) ->
-              list
+              {list, false}
           end
 
         list when is_list(list) ->
-          list
+          {list, false}
       end
 
-    if addresses == :error do
-      :error
-    else
-      now = now_seconds()
-      registry_set = MapSet.new(addresses)
+    sync_registry_nodes_result(addresses, preserve_on_empty?)
+  end
 
-      removed =
-        query!("SELECT address FROM p2p_nodes WHERE on_chain = 1")
-        |> Enum.map(&hd/1)
-        |> Enum.filter(fn addr -> not MapSet.member?(registry_set, addr) end)
+  @doc false
+  def sync_registry_nodes_result(addresses, preserve_on_empty?) do
+    cond do
+      addresses == :error ->
+        :error
 
-      query!("BEGIN IMMEDIATE")
+      addresses == [] and preserve_on_empty? ->
+        ensure_self_node_for_init()
+        GenServer.cast(KademliaLight, :reload_ring)
+        :ok
 
-      try do
-        for addr <- removed do
-          query!("DELETE FROM p2p_nodes WHERE address = ?1", [addr])
-        end
-
-        for address <- addresses do
-          ring_key = KademliaRing.key(address)
-
-          query!(
-            """
-            INSERT INTO p2p_nodes (address, ring_key, on_chain, synced_at)
-            VALUES (?1, ?2, 1, ?3)
-            ON CONFLICT(address) DO UPDATE SET
-              on_chain = 1,
-              ring_key = excluded.ring_key,
-              synced_at = excluded.synced_at
-            """,
-            [address, ring_key, now]
-          )
-        end
-
-        ensure_self_node(now)
-        refresh_known_good_all()
-        query!("COMMIT")
-      rescue
-        exception ->
-          _ = query!("ROLLBACK")
-          reraise(exception, __STACKTRACE__)
-      end
-
-      GenServer.cast(KademliaLight, :reload_ring)
-
-      if removed != [] do
-        KademliaLight.kick_anti_entropy()
-      end
-
-      :ok
+      true ->
+        apply_registry_nodes(addresses)
     end
+  end
+
+  defp apply_registry_nodes(addresses) do
+    now = now_seconds()
+    registry_set = MapSet.new(addresses)
+
+    removed =
+      query!("SELECT address FROM p2p_nodes WHERE on_chain = 1")
+      |> Enum.map(&hd/1)
+      |> Enum.filter(fn addr -> not MapSet.member?(registry_set, addr) end)
+
+    query!("BEGIN IMMEDIATE")
+
+    try do
+      for addr <- removed do
+        query!("DELETE FROM p2p_nodes WHERE address = ?1", [addr])
+      end
+
+      for address <- addresses do
+        ring_key = KademliaRing.key(address)
+
+        query!(
+          """
+          INSERT INTO p2p_nodes (address, ring_key, on_chain, synced_at)
+          VALUES (?1, ?2, 1, ?3)
+          ON CONFLICT(address) DO UPDATE SET
+            on_chain = 1,
+            ring_key = excluded.ring_key,
+            synced_at = excluded.synced_at
+          """,
+          [address, ring_key, now]
+        )
+      end
+
+      ensure_self_node(now)
+      refresh_known_good_all()
+      query!("COMMIT")
+    rescue
+      exception ->
+        _ = query!("ROLLBACK")
+        reraise(exception, __STACKTRACE__)
+    end
+
+    GenServer.cast(KademliaLight, :reload_ring)
+
+    if removed != [] do
+      KademliaLight.kick_anti_entropy()
+    end
+
+    :ok
   end
 
   def ensure_self_node_for_init() do
@@ -533,7 +556,7 @@ defmodule Model.KademliaSql do
 
   def clear_invalid_objects() do
     await(Chains.Diode)
-    await(Chains.Moonbeam)
+    await(Chains.Base)
     epoch = TicketStore.epoch() - 1
 
     count =

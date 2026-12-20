@@ -66,5 +66,22 @@ defmodule RemoteChain.EdgeTest do
       assert %{"error" => error} = Jason.decode!(body)
       assert error == RemoteChain.execution_reverted_rpc_error()
     end
+
+    test "getblockpeak and getblockheader serve static final block without RPC" do
+      final = Chains.Moonbeam.final_block_number()
+
+      assert ["response", ^final] =
+               Edge.handle_async_msg(Chains.Moonbeam, ["getblockpeak"], %{})
+
+      assert ["response", header] =
+               Edge.handle_async_msg(
+                 Chains.Moonbeam,
+                 ["getblockheader", DiodeClient.Rlpx.uint2bin(final)],
+                 %{}
+               )
+
+      assert header["number"] == final
+      assert header["timestamp"] == Chains.Moonbeam.final_block_timestamp()
+    end
   end
 end

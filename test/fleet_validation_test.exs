@@ -7,6 +7,7 @@ defmodule FleetValidationTest do
   alias DiodeClient.{ABI, Object.TicketV2, Wallet}
   import TicketV2, only: [ticketv2: 1]
 
+  @base_id Chains.Base.chain_id()
   @moonbeam_id Chains.Moonbeam.chain_id()
 
   setup do
@@ -39,13 +40,13 @@ defmodule FleetValidationTest do
     assert exists == 1
   end
 
-  test "ensure_valid stores registry_exists when GetFleet returns integer exists" do
-    fleet = Chains.Moonbeam.developer_fleet_address()
+  test "ensure_valid stores registry_exists and stake for Base when GetFleet returns integer exists" do
+    fleet = Chains.Base.developer_fleet_address()
     now = System.os_time(:second)
     large_stake = 1_099_000_000_000_000_000_000
 
     Model.FleetSql.upsert(%{
-      chain_id: @moonbeam_id,
+      chain_id: @base_id,
       fleet: fleet,
       is_contract: 1,
       registry_exists: 0,
@@ -68,7 +69,7 @@ defmodule FleetValidationTest do
 
     ticket =
       ticketv2(
-        chain_id: @moonbeam_id,
+        chain_id: @base_id,
         server_id: Wallet.address!(Diode.wallet()),
         fleet_contract: fleet,
         total_connections: 1,
@@ -80,18 +81,18 @@ defmodule FleetValidationTest do
 
     assert :ok = FleetValidation.ensure_valid(ticket)
 
-    row = Model.FleetSql.get(@moonbeam_id, fleet)
+    row = Model.FleetSql.get(@base_id, fleet)
     assert row.registry_exists == 1
     assert row.stake == large_stake
     assert row.registry_checked_at > 0
   end
 
-  test "ensure_valid rejects fleet when GetFleet returns integer exists 0" do
-    fleet = Chains.Moonbeam.developer_fleet_address()
+  test "ensure_valid rejects Base fleet when GetFleet returns integer exists 0" do
+    fleet = Chains.Base.developer_fleet_address()
     now = System.os_time(:second)
 
     Model.FleetSql.upsert(%{
-      chain_id: @moonbeam_id,
+      chain_id: @base_id,
       fleet: fleet,
       is_contract: 1,
       registry_exists: 0,
@@ -114,7 +115,7 @@ defmodule FleetValidationTest do
 
     ticket =
       ticketv2(
-        chain_id: @moonbeam_id,
+        chain_id: @base_id,
         server_id: Wallet.address!(Diode.wallet()),
         fleet_contract: fleet,
         total_connections: 1,
@@ -126,15 +127,19 @@ defmodule FleetValidationTest do
 
     assert :ok = FleetValidation.ensure_valid(ticket)
 
-    row = Model.FleetSql.get(@moonbeam_id, fleet)
+    row = Model.FleetSql.get(@base_id, fleet)
     assert row.registry_exists == 0
   end
 
-  test "ensure_valid returns :ok without persisting invalid row when get_code RPC fails" do
+  test "ensure_valid skips all RPCs and returns :ok for frozen Moonbeam chain" do
     fleet = Chains.Moonbeam.developer_fleet_address()
 
     Application.put_env(:diode, :fleet_validation_contract_fn, fn _chain_id, _fleet ->
-      raise "RPC error in Chains.Base.eth_getCode([\"0x\", \"latest\"]): block not found"
+      flunk("contract RPC must not be called for frozen Moonbeam chain")
+    end)
+
+    Application.put_env(:diode, :fleet_validation_registry_fn, fn _chain_id, _fleet ->
+      flunk("registry RPC must not be called for frozen Moonbeam chain")
     end)
 
     ticket =
@@ -145,7 +150,7 @@ defmodule FleetValidationTest do
         total_connections: 1,
         total_bytes: 4096,
         local_address: "fleet_validation_test",
-        epoch: 1,
+        epoch: 689,
         device_signature: <<0::520>>
       )
 
@@ -153,12 +158,35 @@ defmodule FleetValidationTest do
     assert Model.FleetSql.get(@moonbeam_id, fleet) == nil
   end
 
+  test "ensure_valid returns :ok without persisting invalid row when get_code RPC fails" do
+    fleet = Chains.Base.developer_fleet_address()
+
+    Application.put_env(:diode, :fleet_validation_contract_fn, fn _chain_id, _fleet ->
+      raise "RPC error in Chains.Base.eth_getCode([\"0x\", \"latest\"]): block not found"
+    end)
+
+    ticket =
+      ticketv2(
+        chain_id: @base_id,
+        server_id: Wallet.address!(Diode.wallet()),
+        fleet_contract: fleet,
+        total_connections: 1,
+        total_bytes: 4096,
+        local_address: "fleet_validation_test",
+        epoch: 1,
+        device_signature: <<0::520>>
+      )
+
+    assert :ok = FleetValidation.ensure_valid(ticket)
+    assert Model.FleetSql.get(@base_id, fleet) == nil
+  end
+
   test "ensure_valid returns :ok without overwriting FleetSql when registry RPC fails" do
-    fleet = Chains.Moonbeam.developer_fleet_address()
+    fleet = Chains.Base.developer_fleet_address()
     now = System.os_time(:second)
 
     Model.FleetSql.upsert(%{
-      chain_id: @moonbeam_id,
+      chain_id: @base_id,
       fleet: fleet,
       is_contract: 1,
       registry_exists: 0,
@@ -174,7 +202,7 @@ defmodule FleetValidationTest do
 
     ticket =
       ticketv2(
-        chain_id: @moonbeam_id,
+        chain_id: @base_id,
         server_id: Wallet.address!(Diode.wallet()),
         fleet_contract: fleet,
         total_connections: 1,
@@ -185,6 +213,6 @@ defmodule FleetValidationTest do
       )
 
     assert :ok = FleetValidation.ensure_valid(ticket)
-    assert Model.FleetSql.get(@moonbeam_id, fleet).registry_checked_at == 0
+    assert Model.FleetSql.get(@base_id, fleet).registry_checked_at == 0
   end
 end

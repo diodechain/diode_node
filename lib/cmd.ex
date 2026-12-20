@@ -33,7 +33,7 @@ defmodule Diode.Cmd do
     IO.puts("Connected Peers  : #{peercount}")
     IO.puts("")
 
-    chain = Chains.Moonbeam
+    chain = Chains.default_ticket_chain()
     epoch = RemoteChain.epoch(chain)
     IO.puts("Current Epoch    : #{epoch}")
     IO.puts("Ticket Score     : #{TicketStore.epoch_score(epoch)}")

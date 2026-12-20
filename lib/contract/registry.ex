@@ -62,7 +62,29 @@ defmodule Contract.Registry do
   end
 
   def relay_rewards(chain_id, address) do
-    call(chain_id, "relayRewards", ["address"], [address]) |> :binary.decode_unsigned()
+    call(chain_id, "RelayRewards", ["address"], [address]) |> :binary.decode_unsigned()
+  end
+
+  def relay_withdraw_tx(node_address, chain_id) do
+    Shell.transaction(
+      Diode.wallet(),
+      RemoteChain.registry_address(chain_id),
+      "RelayWithdraw",
+      ["address"],
+      [node_address],
+      chainId: chain_id
+    )
+  end
+
+  def end_epoch_for_fleet_tx(fleet, chain_id) do
+    Shell.transaction(
+      Diode.wallet(),
+      RemoteChain.registry_address(chain_id),
+      "EndEpochForFleet",
+      ["address"],
+      [fleet],
+      chainId: chain_id
+    )
   end
 
   def current_epoch(chain_id) do

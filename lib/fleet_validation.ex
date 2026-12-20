@@ -16,6 +16,16 @@ defmodule FleetValidation do
     chain_id = Ticket.chain_id(ticket)
     fleet = Ticket.fleet_contract(ticket)
 
+    if RemoteChain.frozen?(chain_id) do
+      # Stay forgiving to outdated clients on retired frozen chains without
+      # making any RPC requests to the halted chain.
+      :ok
+    else
+      do_ensure_valid(ticket, chain_id, fleet)
+    end
+  end
+
+  defp do_ensure_valid(ticket, chain_id, fleet) do
     case safe_refresh(chain_id, fleet, FleetSql.get(chain_id, fleet)) do
       {:ok, row} ->
         with :ok <- validate_contract(row),
@@ -124,10 +134,10 @@ defmodule FleetValidation do
       now - row.registry_checked_at >= @stake_refresh_seconds
   end
 
-  defp needs_stake?(nil, chain_id, _now), do: moonbeam?(chain_id)
+  defp needs_stake?(nil, chain_id, _now), do: registry_light_chain?(chain_id)
 
   defp needs_stake?(row, chain_id, now) do
-    moonbeam?(chain_id) and now - row.stake_checked_at >= @stake_refresh_seconds
+    registry_light_chain?(chain_id) and now - row.stake_checked_at >= @stake_refresh_seconds
   end
 
   defp empty_row(chain_id, fleet) do
@@ -172,7 +182,7 @@ defmodule FleetValidation do
   end
 
   defp maybe_warn_zero_stake(row, chain_id) do
-    if moonbeam?(chain_id) and row.stake == 0 do
+    if registry_light_chain?(chain_id) and row.stake == 0 do
       key = {:fleet_zero_stake_warn, chain_id, row.fleet}
       now = System.os_time(:second)
       last = Ets.lookup(Diode, key, fn -> 0 end)
@@ -191,9 +201,14 @@ defmodule FleetValidation do
     RemoteChain.chainimpl(chain_id) in @diode_l1_chains
   end
 
-  defp get_fleet_chain?(chain_id), do: not diode_l1?(chain_id)
+  defp get_fleet_chain?(chain_id) do
+    impl = RemoteChain.chainimpl(chain_id)
+    not diode_l1?(chain_id) and impl != Chains.OasisSapphire and not RemoteChain.frozen?(chain_id)
+  end
 
-  defp moonbeam?(chain_id), do: chain_id == Chains.Moonbeam.chain_id()
+  defp registry_light_chain?(chain_id) do
+    RemoteChain.chainimpl(chain_id) in [Chains.Base, Chains.Anvil]
+  end
 
   defp registry_fleet(chain_id, fleet) do
     case Application.get_env(:diode, :fleet_validation_registry_fn) do

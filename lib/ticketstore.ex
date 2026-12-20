@@ -57,17 +57,25 @@ defmodule TicketStore do
   end
 
   def device_paid_bytes(device, fleet) do
-    tck =
-      find(device, fleet, epoch()) ||
-        Enum.find_value(RemoteChain.chains(), fn chain ->
-          epoch = RemoteChain.epoch(chain)
-          find(device, fleet, epoch)
+    default_chain_id = Chains.default_ticket_chain().chain_id()
+    wall_epoch = epoch()
+
+    candidates =
+      [{default_chain_id, wall_epoch}] ++
+        Enum.flat_map(RemoteChain.edge_chains(), fn chain ->
+          chain_id = chain.chain_id()
+          [{chain_id, wall_epoch}, {chain_id, RemoteChain.epoch(chain)}]
         end)
 
-    case tck do
-      nil -> 0
-      tck -> Ticket.total_bytes(tck)
-    end
+    candidates
+    |> Enum.uniq()
+    |> Enum.map(fn {chain_id, ep} ->
+      case find(chain_id, device, fleet, ep) do
+        nil -> 0
+        tck -> Ticket.total_bytes(tck)
+      end
+    end)
+    |> Enum.max(fn -> 0 end)
   end
 
   def device_unpaid_bytes(device, fleet) do
@@ -81,7 +89,7 @@ defmodule TicketStore do
   end
 
   def epoch() do
-    div(System.os_time(:second), Chains.Moonbeam.epoch_duration())
+    div(System.os_time(:second), Chains.Base.epoch_duration())
   end
 
   def tickets(chainmod, epoch) when is_atom(chainmod) do
@@ -91,8 +99,8 @@ defmodule TicketStore do
   def tickets(chain_id, epoch) do
     if epoch in recent_epochs(chain_id) do
       if not Ets.member?(__MODULE__, {:meta, epoch, chain_id}) do
-        for tck <- TicketSql.tickets(epoch) do
-          key = {Ticket.device_address(tck), Ticket.fleet_contract(tck), epoch}
+        for tck <- TicketSql.tickets(epoch), Ticket.chain_id(tck) == chain_id do
+          key = {chain_id, Ticket.device_address(tck), Ticket.fleet_contract(tck), epoch}
           Ets.put(__MODULE__, key, tck)
 
           Ets.put(
@@ -115,7 +123,7 @@ defmodule TicketStore do
 
   # Should be called on each new block
   def maybe_submit_tickets() do
-    maybe_submit_tickets(Chains.Moonbeam)
+    maybe_submit_tickets(Chains.default_ticket_chain())
   end
 
   def maybe_submit_tickets(chainmod) when is_atom(chainmod) do
@@ -123,19 +131,21 @@ defmodule TicketStore do
   end
 
   def maybe_submit_tickets(chain_id) do
-    blocknum = RemoteChain.peaknumber(chain_id)
+    if RemoteChain.accepts_transactions?(chain_id) do
+      blocknum = RemoteChain.peaknumber(chain_id)
 
-    if not Diode.dev_mode?() and
-         RemoteChain.epoch_progress(chain_id, blocknum) > 0.1 do
-      epoch = RemoteChain.epoch(chain_id, blocknum)
-      submit_tickets(chain_id, epoch - 1)
+      if not Diode.dev_mode?() and
+           RemoteChain.epoch_progress(chain_id, blocknum) > 0.1 do
+        epoch = RemoteChain.epoch(chain_id, blocknum)
+        submit_tickets(chain_id, epoch - 1)
+      end
     end
   end
 
   def submit_tickets() do
-    chain_id = Chains.Moonbeam
-    epoch = RemoteChain.epoch(chain_id) - 1
-    submit_tickets(chain_id, epoch)
+    chain = Chains.default_ticket_chain()
+    epoch = RemoteChain.epoch(chain) - 1
+    submit_tickets(chain.chain_id(), epoch)
   end
 
   def submit_tickets(chain_id, epoch) do
@@ -155,10 +165,12 @@ defmodule TicketStore do
 
     if tickets != [] do
       if length(tickets) == 10 do
+        chain_id = Ticket.chain_id(hd(tickets))
+
         Debouncer.delay(
-          {__MODULE__, :submit_tickets},
+          {__MODULE__, :submit_tickets, chain_id},
           fn ->
-            maybe_submit_tickets()
+            maybe_submit_tickets(chain_id)
           end,
           :timer.minutes(5)
         )
@@ -229,7 +241,7 @@ defmodule TicketStore do
     epoch = RemoteChain.epoch(chain_id)
     address = Wallet.address!(wallet)
     fleet = Ticket.fleet_contract(tck)
-    last = find(address, fleet, tepoch)
+    last = find(chain_id, address, fleet, tepoch)
     ticket_usage = if last == nil, do: 0, else: Ticket.total_bytes(last)
 
     usage =
@@ -270,24 +282,37 @@ defmodule TicketStore do
 
   defp put_ticket(tck, device = <<_::160>>, fleet = <<_f::160>>, epoch) when is_integer(epoch) do
     tck = Ticket.with_device_address(tck, device)
-    key = {device, fleet, epoch}
+    chain_id = Ticket.chain_id(tck)
+    key = {chain_id, device, fleet, epoch}
 
     Debouncer.delay(key, fn ->
       addr = Base16.encode(device)
       bytes = Ticket.total_bytes(tck)
       conns = Ticket.total_connections(tck)
       epoch = Ticket.epoch(tck)
-      Logger.info("Storing device ticket #{addr} #{bytes} bytes #{conns} conns @ #{epoch}")
+
+      Logger.info(
+        "Storing device ticket #{addr} #{bytes} bytes #{conns} conns @ #{epoch} (chain #{chain_id})"
+      )
+
       TicketSql.put_ticket(tck)
-      update_epoch_score(Ticket.chain_id(tck), epoch)
+      update_epoch_score(chain_id, epoch)
     end)
 
     Ets.put(__MODULE__, key, tck)
   end
 
   def find(device = <<_::160>>, fleet = <<_f::160>>, epoch) when is_integer(epoch) do
-    Ets.lookup(__MODULE__, {device, fleet, epoch}, fn ->
+    default_chain = Chains.default_ticket_chain().chain_id()
+
+    find(default_chain, device, fleet, epoch) ||
       TicketSql.find(device, fleet, epoch)
+  end
+
+  def find(chain_id, device = <<_::160>>, fleet = <<_f::160>>, epoch)
+      when is_integer(chain_id) and is_integer(epoch) do
+    Ets.lookup(__MODULE__, {chain_id, device, fleet, epoch}, fn ->
+      TicketSql.find(chain_id, device, fleet, epoch)
     end)
   end
 
@@ -332,7 +357,15 @@ defmodule TicketStore do
     score = ticket_score - submitted
     {fleet_value, ctx} = fleet_value_cached(ctx, chain_id, fleet, epoch + 1)
     {fleet_score, ctx} = fleet_score_cached(ctx, chain_id, fleet, epoch)
-    {div(score * fleet_value, fleet_score), ctx}
+
+    value =
+      if score <= 0 or fleet_score <= 0 do
+        0
+      else
+        div(score * fleet_value, fleet_score)
+      end
+
+    {value, ctx}
   end
 
   defp estimate_ticket_score_fast(tck, ctx) do
@@ -428,13 +461,7 @@ defmodule TicketStore do
 
   def fleet_value(chain_id, fleet, epoch) do
     ETSLru.fetch(@ticket_value_cache, {:fleet, chain_id, fleet, epoch}, fn ->
-      n =
-        min(
-          RemoteChain.chainimpl(chain_id).epoch_block(epoch),
-          RemoteChain.peaknumber(chain_id)
-        )
-
-      Contract.Registry.fleet(chain_id, fleet, n).currentBalance
+      Contract.Registry.fleet(chain_id, fleet, "latest").currentBalance
     end)
     |> div(100)
   end

@@ -8,8 +8,16 @@ defmodule RemoteChain do
 
   alias DiodeClient.Base16
 
-  def epoch(chain_id, number \\ nil),
-    do: chainimpl(chain_id).epoch(number || peaknumber(chain_id))
+  def epoch(chain_id, number \\ nil)
+
+  def epoch(chain_id, nil) do
+    case final_epoch(chain_id) do
+      final when is_integer(final) -> final
+      nil -> chainimpl(chain_id).epoch(peaknumber(chain_id))
+    end
+  end
+
+  def epoch(chain_id, number), do: chainimpl(chain_id).epoch(number)
 
   @doc """
   Valid ticket epochs for `chain_id`.
@@ -42,7 +50,14 @@ defmodule RemoteChain do
 
   def blockhash(chain_id, number), do: block(chain_id, number)["hash"] |> Base16.decode()
   def blocktime(chain_id, number), do: block(chain_id, number)["timestamp"] |> Base16.decode_int()
-  def peaknumber(chain_id), do: RemoteChain.RPCCache.block_number(chain_id)
+
+  def peaknumber(chain_id) do
+    case final_block_number(chain_id) do
+      final when is_integer(final) -> final
+      nil -> RemoteChain.RPCCache.block_number(chain_id)
+    end
+  end
+
   def registry_address(chain_id), do: chainimpl(chain_id).registry_address()
   def developer_fleet_address(chain_id), do: chainimpl(chain_id).developer_fleet_address()
   def transaction_hash(chain_id), do: chainimpl(chain_id).transaction_hash()
@@ -55,16 +70,18 @@ defmodule RemoteChain do
 
     @chains [
       Chains.Diode,
-      Chains.Moonbeam,
       Chains.OasisSapphire,
       Chains.Base
     ]
   end
 
   @all_chains Enum.uniq([
+                Chains.Diode,
                 Chains.DiodeDev,
                 Chains.DiodeStaging,
-                Chains.Moonbeam | @chains
+                Chains.Moonbeam,
+                Chains.OasisSapphire,
+                Chains.Base | @chains
               ])
 
   @doc """
@@ -109,6 +126,13 @@ defmodule RemoteChain do
   def chains(), do: @chains
 
   @doc """
+  Chains routed on Edge v2 prefixes. Includes retired frozen chains with static
+  final headers (such as Moonbeam) so legacy clients keep getting answers
+  without spawning a `RemoteChain.Sup` or issuing Moonbeam RPCs.
+  """
+  def edge_chains(), do: Enum.uniq(@chains ++ [Chains.Moonbeam])
+
+  @doc """
   Whether the node should attempt to submit transactions to this chain.
 
   Moonbeam no longer accepts new transactions; treat submits as immediate
@@ -142,6 +166,32 @@ defmodule RemoteChain do
       not Code.ensure_loaded?(impl) -> nil
       not function_exported?(impl, :final_block_number, 0) -> nil
       true -> impl.final_block_number()
+    end
+  end
+
+  @doc """
+  The epoch corresponding to a frozen chain's final block, or `nil` for active chains.
+  """
+  def final_epoch(chain) do
+    impl = chainimpl(chain)
+
+    cond do
+      not Code.ensure_loaded?(impl) -> nil
+      not function_exported?(impl, :final_epoch, 0) -> nil
+      true -> impl.final_epoch()
+    end
+  end
+
+  @doc """
+  The static final block header map for a frozen chain, or `nil` for active chains.
+  """
+  def final_block_header(chain) do
+    impl = chainimpl(chain)
+
+    cond do
+      not Code.ensure_loaded?(impl) -> nil
+      not function_exported?(impl, :final_block_header, 0) -> nil
+      true -> impl.final_block_header()
     end
   end
 

@@ -90,12 +90,13 @@ defmodule Network.DeviceNotifyTest do
   test "notify_fleet_issue maps validation reasons and still allows informational only" do
     wallet = Wallet.new()
     device = Wallet.address!(wallet)
-    fleet = Chains.Moonbeam.developer_fleet_address()
+    base_id = Chains.Base.chain_id()
+    fleet = Chains.Base.developer_fleet_address()
     PubSub.subscribe({:edge, device})
 
     ticket =
       ticketv2(
-        chain_id: @moonbeam_id,
+        chain_id: base_id,
         server_id: Wallet.address!(Diode.wallet()),
         fleet_contract: fleet,
         total_connections: 1,
@@ -108,7 +109,7 @@ defmodule Network.DeviceNotifyTest do
     now = System.os_time(:second)
 
     Model.FleetSql.upsert(%{
-      chain_id: @moonbeam_id,
+      chain_id: base_id,
       fleet: fleet,
       is_contract: 0,
       registry_exists: 0,
@@ -142,7 +143,7 @@ defmodule Network.DeviceNotifyTest do
     other_fleet = Wallet.new() |> Wallet.address!()
 
     Model.FleetSql.upsert(%{
-      chain_id: @moonbeam_id,
+      chain_id: base_id,
       fleet: other_fleet,
       is_contract: 1,
       registry_exists: 0,
@@ -154,7 +155,7 @@ defmodule Network.DeviceNotifyTest do
 
     ticket2 =
       ticketv2(
-        chain_id: @moonbeam_id,
+        chain_id: base_id,
         server_id: Wallet.address!(Diode.wallet()),
         fleet_contract: other_fleet,
         total_connections: 1,
