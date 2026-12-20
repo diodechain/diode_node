@@ -2,7 +2,7 @@
 # Copyright 2021-2024 Diode
 # Licensed under the Diode License, Version 1.1
 defmodule RemoteChain.Edge do
-  alias DiodeClient.{ABI, Base16, Contracts.CallPermit, Hash, Rlp, Rlpx, Secp256k1, Wallet}
+  alias DiodeClient.{ABI, Base16, Hash, Rlp, Rlpx, Secp256k1, Wallet}
   import Network.EdgeV2, only: [response: 1, response: 2, error: 1]
   require Logger
 
@@ -155,15 +155,8 @@ defmodule RemoteChain.Edge do
           {:error, error} -> error(error)
         end
 
-      ["getmetanonce", block, address] ->
-        RemoteChain.RPC.call!(
-          chain,
-          to: Base16.encode(CallPermit.address()),
-          data: Base16.encode(CallPermit.nonces(address)),
-          block: hex_blockref(chain, block)
-        )
-        |> Base16.decode_int()
-        |> response()
+      ["getmetanonce", _block, _address] ->
+        error("not supported")
 
       ["sendmetatransaction", tx] ->
         cond do
@@ -174,8 +167,13 @@ defmodule RemoteChain.Edge do
             CallPermitAdapter.forward_metatransaction(chain, tx)
 
           true ->
-            {to, call, sender, min_gas_limit} = prepare_metatransaction(chain, Rlp.decode!(tx))
-            send_metatransaction(chain, to, call, sender, min_gas_limit)
+            case prepare_metatransaction(chain, Rlp.decode!(tx)) do
+              {:ok, {to, call, sender, min_gas_limit}} ->
+                send_metatransaction(chain, to, call, sender, min_gas_limit)
+
+              {:error, reason} ->
+                error(reason)
+            end
         end
 
       ["rpc", "eth_call", params] when chain != Chains.OasisSapphire ->
@@ -302,7 +300,7 @@ defmodule RemoteChain.Edge do
         [owner, salt, target]
       )
 
-    {wallet_factory_address(chain), call, owner, @default_gas_limit}
+    {:ok, {wallet_factory_address(chain), call, owner, @default_gas_limit}}
   end
 
   defp prepare_metatransaction(_chain, ["dm1", sender, id, nonce, deadline, dst, data, v, r, s]) do
@@ -319,21 +317,10 @@ defmodule RemoteChain.Edge do
         [nonce, deadline, dst, data, v, r, s]
       )
 
-    {id, call, sender, @default_gas_limit}
+    {:ok, {id, call, sender, @default_gas_limit}}
   end
 
-  defp prepare_metatransaction(_chain, [from, to, value, call, gaslimit, deadline, v, r, s]) do
-    # These are CallPermit metatransactions
-    # Testing transaction
-    value = Rlpx.bin2uint(value)
-    gaslimit = Rlpx.bin2uint(gaslimit)
-    deadline = Rlpx.bin2uint(deadline)
-    v = Rlpx.bin2uint(v)
-    r = Rlpx.bin2uint(r)
-    s = Rlpx.bin2uint(s)
-    call = CallPermit.dispatch(from, to, value, call, gaslimit, deadline, {v, r, s})
-    {CallPermit.address(), call, from, gaslimit}
-  end
+  defp prepare_metatransaction(_chain, _other), do: {:error, "unsupported metatransaction"}
 
   defp send_metatransaction(chain, to, call, sender, min_gas_limit) do
     # Can't do this pre-check always because we will be receiving batches of future nonces
