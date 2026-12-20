@@ -220,6 +220,38 @@ defmodule Network.TicketSubmissionTest do
     assert TicketStore.device_paid_bytes(device, fleet) == 99_999
   end
 
+  test "device_paid_bytes does not let a smaller Base ticket hide a larger Moonbeam ticket" do
+    wallet = clientid(1)
+    device = Wallet.address!(wallet)
+    fleet = RemoteChain.developer_fleet_address(@chain)
+    wall_epoch = TicketStore.epoch()
+
+    base_ticket =
+      build_ticket(wallet, epoch: wall_epoch, total_bytes: 500, total_connections: 1)
+
+    moonbeam_ticket =
+      ticketv2(
+        chain_id: Chains.Moonbeam.chain_id(),
+        server_id: Wallet.address!(Diode.wallet()),
+        total_connections: 2,
+        total_bytes: 75_000,
+        local_address: "moonbeam_paid_bytes_test",
+        epoch: wall_epoch,
+        fleet_contract: fleet
+      )
+      |> Ticket.device_sign(Wallet.privkey!(wallet))
+
+    Model.Ets.put(TicketStore, {@chain.chain_id(), device, fleet, wall_epoch}, base_ticket)
+
+    Model.Ets.put(
+      TicketStore,
+      {Chains.Moonbeam.chain_id(), device, fleet, wall_epoch},
+      moonbeam_ticket
+    )
+
+    assert TicketStore.device_paid_bytes(device, fleet) == 75_000
+  end
+
   test "accepts outdated Moonbeam ticketv2 cleanly without Moonbeam RPC" do
     wallet = clientid(1)
     fleet = Chains.Moonbeam.developer_fleet_address()

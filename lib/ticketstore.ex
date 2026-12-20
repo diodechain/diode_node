@@ -60,19 +60,22 @@ defmodule TicketStore do
     default_chain_id = Chains.default_ticket_chain().chain_id()
     wall_epoch = epoch()
 
-    tck =
-      find(default_chain_id, device, fleet, wall_epoch) ||
-        Enum.find_value(RemoteChain.edge_chains(), fn chain ->
+    candidates =
+      [{default_chain_id, wall_epoch}] ++
+        Enum.flat_map(RemoteChain.edge_chains(), fn chain ->
           chain_id = chain.chain_id()
-
-          find(chain_id, device, fleet, wall_epoch) ||
-            find(chain_id, device, fleet, RemoteChain.epoch(chain))
+          [{chain_id, wall_epoch}, {chain_id, RemoteChain.epoch(chain)}]
         end)
 
-    case tck do
-      nil -> 0
-      tck -> Ticket.total_bytes(tck)
-    end
+    candidates
+    |> Enum.uniq()
+    |> Enum.map(fn {chain_id, ep} ->
+      case find(chain_id, device, fleet, ep) do
+        nil -> 0
+        tck -> Ticket.total_bytes(tck)
+      end
+    end)
+    |> Enum.max(fn -> 0 end)
   end
 
   def device_unpaid_bytes(device, fleet) do
