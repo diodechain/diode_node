@@ -128,7 +128,7 @@ defmodule Network.TicketSubmission do
     fleet = Ticket.fleet_contract(ticket)
     epoch = Ticket.epoch(ticket)
 
-    last_ticket = TicketStore.find(device, fleet, epoch)
+    last_ticket = TicketStore.find(Ticket.chain_id(ticket), device, fleet, epoch)
 
     if last_ticket != nil do
       TicketStore.reset_device_usage(device, Ticket.total_bytes(last_ticket))
@@ -150,7 +150,7 @@ defmodule Network.TicketSubmission do
     fleet = Ticket.fleet_contract(ticket)
     epoch = Ticket.epoch(ticket)
 
-    last = TicketStore.find(device, fleet, epoch)
+    last = TicketStore.find(Ticket.chain_id(ticket), device, fleet, epoch)
     ticket_usage = if last == nil, do: 0, else: Ticket.total_bytes(last)
     te = Ticket.epoch(ticket)
 

@@ -77,7 +77,7 @@ defmodule Chains do
   if Mix.env() == :test do
     def default_ticket_chain(), do: Chains.Anvil
   else
-    def default_ticket_chain(), do: Chains.Moonbeam
+    def default_ticket_chain(), do: Chains.Base
   end
 end
 
@@ -139,9 +139,12 @@ defmodule Chains.Moonbeam do
   block. Update this if/when the chain resumes or hard-forks.
   """
   @final_block_number 16_796_699
+  @final_block_timestamp 1_786_361_772
+  @final_epoch div(@final_block_timestamp, 2_592_000)
 
   def chain_id(), do: 1284
   def expected_block_intervall(), do: 6
+  def epoch(@final_block_number), do: @final_epoch
   def epoch(n), do: Chains.epoch(__MODULE__, n)
   def epoch_progress(n), do: Chains.epoch_progress(__MODULE__, n)
 
@@ -161,6 +164,31 @@ defmodule Chains.Moonbeam do
   @doc "The final block number of this chain. Only meaningful when `frozen?/0` is true."
   def final_block_number, do: @final_block_number
 
+  @doc "The unix timestamp of `final_block_number/0`."
+  def final_block_timestamp, do: @final_block_timestamp
+
+  @doc "The ticket epoch corresponding to `final_block_number/0`."
+  def final_epoch, do: @final_epoch
+
+  @doc "Static final block header for serving legacy clients without Moonbeam RPC."
+  def final_block_header do
+    %{
+      "block_hash" =>
+        Base16.decode("0xb0f26105835bc47af66c29df7a60acd7abda9fb709cd051bc5e65ccec415fb6d"),
+      "miner" => Base16.decode("0xe751b9ea560a200161d1b70249495e3d22ec5b00"),
+      "miner_signature" => nil,
+      "nonce" => 0,
+      "number" => @final_block_number,
+      "previous_block" =>
+        Base16.decode("0xc991dac4a370ea4c26ee5b97cb88b4ca72459494b42cc1f862f474a7b62b2311"),
+      "state_hash" =>
+        Base16.decode("0x4a44d6929145d77460d15d4623d58116cf886a3f9c56f68349f2f53ce353d483"),
+      "timestamp" => @final_block_timestamp,
+      "transaction_hash" =>
+        Base16.decode("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
+    }
+  end
+
   def additional_endpoints() do
     ~w(
       https://moonbeam.api.onfinality.io/public
@@ -171,7 +199,7 @@ defmodule Chains.Moonbeam do
   def rpc_endpoints(), do: RemoteChain.ChainList.rpc_endpoints(__MODULE__, additional_endpoints())
   def ws_endpoints(), do: RemoteChain.ChainList.ws_endpoints(__MODULE__, additional_endpoints())
   def registry_address(), do: Base16.decode("0xD78653669fd3df4dF8F3141Ffa53462121d117a4")
-  def developer_fleet_address(), do: Base16.decode("0xa0A4dc6623eC96122066195DE34a813846dC0fC0")
+  def developer_fleet_address(), do: Base16.decode("0x8aFe08d333f785C818199a5bdc7A52ac6Ffc492A")
   def transaction_hash(), do: &Hash.keccak_256/1
 
   def check_url(url) do

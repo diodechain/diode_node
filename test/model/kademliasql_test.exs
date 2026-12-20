@@ -27,6 +27,16 @@ defmodule Model.KademliaSqlTest do
     refute b in registry_addresses()
   end
 
+  test "sync_registry_nodes_result preserves existing on-chain nodes when live registry is empty" do
+    a = Wallet.address!(Wallet.new())
+    b = Wallet.address!(Wallet.new())
+
+    assert :ok = Model.KademliaSql.sync_registry_nodes([a, b])
+    assert :ok = Model.KademliaSql.sync_registry_nodes_result([], true)
+
+    assert Enum.sort(registry_addresses()) == Enum.sort([a, b, Diode.address()])
+  end
+
   test "known_good follows object presence" do
     node = Wallet.new()
     address = Wallet.address!(node)

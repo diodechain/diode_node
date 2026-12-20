@@ -122,8 +122,8 @@ defmodule DiodeClient.Object.TicketDeviceAddressCacheTest do
 
     Model.Sql.query!(
       Model.TicketSql,
-      "REPLACE INTO tickets (device, fleet, epoch, ticket) VALUES(?1, ?2, ?3, ?4)",
-      [device, fleet, epoch, BertInt.encode!(legacy)]
+      "REPLACE INTO tickets (chain_id, device, fleet, epoch, ticket) VALUES(?1, ?2, ?3, ?4, ?5)",
+      [Ticket.chain_id(ticket), device, fleet, epoch, BertInt.encode!(legacy)]
     )
 
     [loaded] = Model.TicketSql.tickets(epoch)

@@ -101,6 +101,23 @@ defmodule TicketStoreSubmitScoringTest do
     end
   end
 
+  test "estimate_ticket_value returns 0 when fleet_score is 0" do
+    wallet = hd(wallets())
+    fleet = RemoteChain.developer_fleet_address(@chain)
+    epoch = RemoteChain.epoch(@chain) - 1
+    seed_fleet_caches!(@chain.chain_id(), fleet, epoch, 1_000_000, 0)
+
+    ticket =
+      build_ticket_struct(wallet,
+        fleet_contract: fleet,
+        epoch: epoch,
+        total_bytes: @ticket_grace,
+        total_connections: 1
+      )
+
+    assert TicketStore.estimate_ticket_value(ticket) == 0
+  end
+
   defp seed_fleet_caches!(chain_id, fleet, epoch, fleet_balance \\ 1_000_000, fleet_score \\ 100) do
     ETSLru.put(@cache, {:fleet, chain_id, fleet, epoch + 1}, fleet_balance)
     ETSLru.put(@cache, {:fleet_score, fleet, chain_id, epoch}, fleet_score)

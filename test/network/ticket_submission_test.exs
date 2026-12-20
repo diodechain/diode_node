@@ -214,10 +214,74 @@ defmodule Network.TicketSubmissionTest do
     wall_ticket =
       build_ticket(wallet, epoch: wall_epoch, total_bytes: 99_999, total_connections: 2)
 
-    Model.Ets.put(TicketStore, {device, fleet, chain_epoch}, old_ticket)
-    Model.Ets.put(TicketStore, {device, fleet, wall_epoch}, wall_ticket)
+    Model.Ets.put(TicketStore, {@chain.chain_id(), device, fleet, chain_epoch}, old_ticket)
+    Model.Ets.put(TicketStore, {@chain.chain_id(), device, fleet, wall_epoch}, wall_ticket)
 
     assert TicketStore.device_paid_bytes(device, fleet) == 99_999
+  end
+
+  test "accepts outdated Moonbeam ticketv2 cleanly without Moonbeam RPC" do
+    wallet = clientid(1)
+    fleet = Chains.Moonbeam.developer_fleet_address()
+    key = Wallet.privkey!(wallet)
+
+    ticket =
+      ticketv2(
+        chain_id: Chains.Moonbeam.chain_id(),
+        server_id: Wallet.address!(Diode.wallet()),
+        total_connections: 1,
+        total_bytes: @ticket_grace,
+        local_address: "moonbeam_legacy_test",
+        epoch: Chains.Moonbeam.final_epoch(),
+        fleet_contract: fleet
+      )
+      |> Ticket.device_sign(key)
+
+    assert {:ok, _} = Network.TicketSubmission.submit(ticket, wallet)
+    assert TicketStore.find(Chains.Moonbeam.chain_id(), Wallet.address!(wallet), fleet, 689)
+  end
+
+  test "TicketSql isolates tickets for the same (device, fleet, epoch) across chains" do
+    wallet = clientid(1)
+    device = Wallet.address!(wallet)
+    fleet = RemoteChain.developer_fleet_address(@chain)
+    epoch = 689
+    key = Wallet.privkey!(wallet)
+
+    base_tck =
+      ticketv2(
+        chain_id: Chains.Base.chain_id(),
+        server_id: Wallet.address!(Diode.wallet()),
+        total_connections: 1,
+        total_bytes: 10_000,
+        local_address: "base_tck",
+        epoch: epoch,
+        fleet_contract: fleet
+      )
+      |> Ticket.device_sign(key)
+      |> Ticket.with_device_address(device)
+
+    glmr_tck =
+      ticketv2(
+        chain_id: Chains.Moonbeam.chain_id(),
+        server_id: Wallet.address!(Diode.wallet()),
+        total_connections: 2,
+        total_bytes: 20_000,
+        local_address: "glmr_tck",
+        epoch: epoch,
+        fleet_contract: fleet
+      )
+      |> Ticket.device_sign(key)
+      |> Ticket.with_device_address(device)
+
+    Model.TicketSql.put_ticket(base_tck)
+    Model.TicketSql.put_ticket(glmr_tck)
+
+    found_base = Model.TicketSql.find(Chains.Base.chain_id(), device, fleet, epoch)
+    found_glmr = Model.TicketSql.find(Chains.Moonbeam.chain_id(), device, fleet, epoch)
+
+    assert Ticket.total_bytes(found_base) == 10_000
+    assert Ticket.total_bytes(found_glmr) == 20_000
   end
 
   defp build_ticket(wallet, opts) do

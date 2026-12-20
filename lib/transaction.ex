@@ -8,7 +8,8 @@ defmodule Diode.Transaction do
       "0x" <> _ ->
         chain = RemoteChain.chainimpl(chain_id)
 
-        if CallPermitAdapter.should_forward_metatransaction?(chain) do
+        if CallPermitAdapter.supports_call_permit?(chain) and
+             CallPermitAdapter.should_forward_metatransaction?(chain) do
           tx =
             %MetaTransaction{
               from: Diode.address(),
@@ -30,7 +31,15 @@ defmodule Diode.Transaction do
           end
         else
           nonce = RemoteChain.NonceProvider.nonce(chain_id)
-          tx = %{tx | nonce: nonce}
+
+          tx =
+            if tx.nonce != nonce do
+              %{tx | nonce: nonce}
+              |> DiodeClient.Transaction.sign(DiodeClient.Wallet.privkey!(Diode.wallet()))
+            else
+              tx
+            end
+
           txhash = Shell.submit_tx(tx)
 
           if is_binary(txhash) do

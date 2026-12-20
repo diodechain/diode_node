@@ -306,7 +306,7 @@ defmodule Network.EdgeV2 do
             handle_subscribe(RemoteChain.diode_l1_fallback())
 
           [prefix, "subscribe"] ->
-            Enum.find_value(RemoteChain.chains(), fn chain ->
+            Enum.find_value(RemoteChain.edge_chains(), fn chain ->
               if prefix == chain.chain_prefix() do
                 chain
               end
@@ -323,11 +323,24 @@ defmodule Network.EdgeV2 do
   end
 
   defp handle_subscribe(chain) do
-    if chain do
-      RemoteChain.NodeProxy.subscribe_block(chain, trigger: true)
-      response("ok")
-    else
-      error("invalid chain")
+    cond do
+      is_nil(chain) ->
+        error("invalid chain")
+
+      RemoteChain.frozen?(chain) ->
+        case RemoteChain.final_block_number(chain) do
+          final when is_integer(final) ->
+            send(self(), {{RemoteChain.NodeProxy, chain}, :block_number, final})
+
+          _ ->
+            :ok
+        end
+
+        response("ok")
+
+      true ->
+        RemoteChain.NodeProxy.subscribe_block(chain, trigger: true)
+        response("ok")
     end
   end
 
@@ -379,7 +392,7 @@ defmodule Network.EdgeV2 do
 
   defp do_handle_async_msg([cmd | rest] = msg, state) do
     chain =
-      Enum.find(RemoteChain.chains(), fn chain ->
+      Enum.find(RemoteChain.edge_chains(), fn chain ->
         prefix = chain.chain_prefix() <> ":"
         String.starts_with?(cmd, prefix)
       end)

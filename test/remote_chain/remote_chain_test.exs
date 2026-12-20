@@ -124,4 +124,20 @@ defmodule RemoteChainTest do
       assert RemoteChain.recent_ticket_epochs(Chains.Diode, 297, now_seconds) == [297, 296]
     end
   end
+
+  describe "Moonbeam zero-RPC retirement" do
+    test "Moonbeam is excluded from live RemoteChain.chains/0 but kept in edge_chains/0" do
+      refute Chains.Moonbeam in RemoteChain.chains()
+      assert Chains.Moonbeam in RemoteChain.edge_chains()
+    end
+
+    test "peaknumber/1, epoch/1, and recent_ticket_epochs/1 return static values without RPC" do
+      assert RemoteChain.peaknumber(Chains.Moonbeam) == 16_796_699
+      assert RemoteChain.epoch(Chains.Moonbeam) == 689
+      assert RemoteChain.final_epoch(Chains.Moonbeam) == 689
+      assert RemoteChain.epoch(Chains.Moonbeam.chain_id()) == 689
+      assert 689 in RemoteChain.recent_ticket_epochs(Chains.Moonbeam)
+      assert TicketStore.epoch() in RemoteChain.recent_ticket_epochs(Chains.Moonbeam)
+    end
+  end
 end

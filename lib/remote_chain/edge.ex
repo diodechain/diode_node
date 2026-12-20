@@ -11,6 +11,38 @@ defmodule RemoteChain.Edge do
   end
 
   def handle_async_msg(chain, msg, state) do
+    if RemoteChain.frozen?(chain) do
+      handle_frozen_async_msg(chain, msg)
+    else
+      do_handle_async_msg(chain, msg, state)
+    end
+  end
+
+  defp handle_frozen_async_msg(chain, msg) do
+    case msg do
+      ["getblockpeak"] ->
+        RemoteChain.peaknumber(chain)
+        |> response()
+
+      ["getblockheader", index] when is_binary(index) ->
+        get_block_header(chain, index)
+        |> response()
+
+      ["sendtransaction", _payload] ->
+        error("transaction_rejected")
+
+      ["sendmetatransaction", _tx] ->
+        error("transaction_rejected")
+
+      ["rpc", "eth_sendRawTransaction", _params] ->
+        response(Jason.encode!(%{"error" => RemoteChain.execution_reverted_rpc_error()}))
+
+      _ ->
+        error("chain retired")
+    end
+  end
+
+  defp do_handle_async_msg(chain, msg, state) do
     case msg do
       ["getblockpeak"] ->
         RemoteChain.peaknumber(chain)
@@ -415,6 +447,36 @@ defmodule RemoteChain.Edge do
   end
 
   def get_block_header(chain, index) do
+    if RemoteChain.frozen?(chain) do
+      get_frozen_block_header(chain, index)
+    else
+      get_live_block_header(chain, index)
+    end
+  end
+
+  defp get_frozen_block_header(chain, index) do
+    final = RemoteChain.final_block_number(chain)
+    header = RemoteChain.final_block_header(chain)
+
+    cond do
+      is_nil(header) ->
+        throw(:block_not_found)
+
+      index == "latest" ->
+        header
+
+      is_binary(index) and Rlpx.bin2uint(index) == final ->
+        header
+
+      is_integer(index) and index == final ->
+        header
+
+      true ->
+        throw(:block_not_found)
+    end
+  end
+
+  defp get_live_block_header(chain, index) do
     index = Rlpx.bin2uint(index)
 
     %{
