@@ -84,4 +84,29 @@ defmodule RemoteChain.EdgeTest do
       assert header["timestamp"] == Chains.Moonbeam.final_block_timestamp()
     end
   end
+
+  describe "removed legacy CallPermit metatransactions" do
+    test "getmetanonce returns not supported error instead of crashing" do
+      assert ["error", "not supported"] =
+               Edge.handle_async_msg(Chains.Diode, ["getmetanonce", "latest", <<0::160>>], %{})
+    end
+
+    test "sendmetatransaction rejects legacy 9-element CallPermit payload cleanly" do
+      payload =
+        DiodeClient.Rlp.encode!([
+          <<1::160>>,
+          <<2::160>>,
+          <<0>>,
+          <<>>,
+          <<100>>,
+          <<100>>,
+          <<27>>,
+          <<1>>,
+          <<2>>
+        ])
+
+      assert ["error", "unsupported metatransaction"] =
+               Edge.handle_async_msg(Chains.Diode, ["sendmetatransaction", payload], %{})
+    end
+  end
 end
