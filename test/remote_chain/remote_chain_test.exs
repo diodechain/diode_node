@@ -105,4 +105,23 @@ defmodule RemoteChainTest do
       assert RemoteChain.final_block_number(Chains.Base) == nil
     end
   end
+
+  describe "recent_ticket_epochs/3" do
+    test "returns both wall-clock and final epochs for frozen chains (Moonbeam)" do
+      now_seconds = 693 * Chains.Moonbeam.epoch_duration() + 100
+
+      assert RemoteChain.recent_ticket_epochs(Chains.Moonbeam, 689, now_seconds) ==
+               [693, 692, 689, 688]
+
+      assert RemoteChain.recent_ticket_epochs(Chains.Moonbeam.chain_id(), 689, now_seconds) ==
+               [693, 692, 689, 688]
+    end
+
+    test "returns only chain epochs for active chains" do
+      now_seconds = 693 * Chains.Base.epoch_duration() + 100
+
+      assert RemoteChain.recent_ticket_epochs(Chains.Base, 690, now_seconds) == [690, 689]
+      assert RemoteChain.recent_ticket_epochs(Chains.Diode, 297, now_seconds) == [297, 296]
+    end
+  end
 end

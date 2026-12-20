@@ -11,6 +11,28 @@ defmodule RemoteChain do
   def epoch(chain_id, number \\ nil),
     do: chainimpl(chain_id).epoch(number || peaknumber(chain_id))
 
+  @doc """
+  Valid ticket epochs for `chain_id`.
+
+  Active chains accept `[current, current - 1]` from the chain's peak block.
+  Frozen chains (such as retired Moonbeam) stop advancing their peak block,
+  so legacy clients may submit either the chain's final epoch (`v1.18.10`) or
+  the current wall-clock epoch (`<= v1.18.6`).
+  """
+  def recent_ticket_epochs(chain_id) do
+    recent_ticket_epochs(chain_id, epoch(chain_id), System.os_time(:second))
+  end
+
+  def recent_ticket_epochs(chain_id, chain_epoch, now_seconds)
+      when is_integer(chain_epoch) and is_integer(now_seconds) do
+    if frozen?(chain_id) do
+      wall_epoch = div(now_seconds, chainimpl(chain_id).epoch_duration())
+      Enum.uniq([wall_epoch, wall_epoch - 1, chain_epoch, chain_epoch - 1])
+    else
+      [chain_epoch, chain_epoch - 1]
+    end
+  end
+
   def epoch_progress(chain_id, number), do: chainimpl(chain_id).epoch_progress(number)
 
   def block(chain_id, number),
