@@ -31,6 +31,59 @@ defmodule Snap.SnapcraftTest do
     end
   end
 
+  test "rsync is listed in build-packages for filtered override-pull sync", %{yaml: yaml} do
+    assert "rsync" in listed_packages(yaml, "build-packages")
+  end
+
+  test "override-pull syncs sources with rsync excluding host _build, deps, and snapcraft work dirs",
+       %{yaml: yaml} do
+    override_pull = block_scalar(yaml, "override-pull")
+
+    refute override_pull =~ ~r/^\s*craftctl\s+default\b/m
+    assert override_pull =~ ~r/\brsync\b/
+    assert override_pull =~ "--delete"
+    assert override_pull =~ "--delete-excluded"
+    assert override_pull =~ ~s("$CRAFT_PROJECT_DIR/")
+    assert override_pull =~ ~s("$CRAFT_PART_SRC/")
+
+    for pattern <- [
+          "/_build",
+          "/deps",
+          "/vendor/*/_build",
+          "/vendor/*/deps",
+          "/parts",
+          "/stage",
+          "/prime",
+          "/overlay",
+          "/.craft"
+        ] do
+      assert override_pull =~ "--exclude='#{pattern}'",
+             "override-pull must exclude #{pattern}"
+    end
+  end
+
+  defp block_scalar(yaml, key) do
+    lines = String.split(yaml, "\n")
+
+    start =
+      Enum.find_index(lines, fn line ->
+        String.match?(line, ~r/^(\s+)#{Regex.escape(key)}:\s*\|\s*$/)
+      end)
+
+    assert is_integer(start), "missing #{key} block in snap/snapcraft.yaml"
+
+    [_, key_indent] = Regex.run(~r/^(\s+)#{Regex.escape(key)}:/, Enum.at(lines, start))
+    key_indent_len = String.length(key_indent)
+
+    lines
+    |> Enum.drop(start + 1)
+    |> Enum.take_while(fn line ->
+      line == "" or
+        String.length(line) - String.length(String.trim_leading(line)) > key_indent_len
+    end)
+    |> Enum.join("\n")
+  end
+
   defp listed_packages(yaml, section) do
     lines = String.split(yaml, "\n")
 

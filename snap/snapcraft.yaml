@@ -48,6 +48,7 @@ parts:
       - libtool
       - make
       - procps
+      - rsync
       - snapd
       - unzip
       - wget
@@ -65,7 +66,32 @@ parts:
       - mawk
       - zlib1g
     override-pull: |
-      craftctl default
+      # Sync project sources without host build/runtime artifacts (_build, deps,
+      # nodedata_*, etc.) so incremental snapcraft builds never overlay stale host
+      # _build/prod artifacts onto the container's build directory.
+      rsync -a --no-owner --no-group --delete --delete-excluded \
+        --exclude='/_build' \
+        --exclude='/deps' \
+        --exclude='/vendor/*/_build' \
+        --exclude='/vendor/*/deps' \
+        --exclude='/parts' \
+        --exclude='/stage' \
+        --exclude='/prime' \
+        --exclude='/overlay' \
+        --exclude='/.craft' \
+        --exclude='/nodedata_*' \
+        --exclude='/data_*' \
+        --exclude='/out' \
+        --exclude='/cache' \
+        --exclude='/logs' \
+        --exclude='/clones' \
+        --exclude='/doc' \
+        --exclude='/*.snap' \
+        --exclude='/*.log' \
+        --exclude='/erl_crash.dump' \
+        --exclude='/.elixir_ls' \
+        --exclude='/.expert' \
+        "$CRAFT_PROJECT_DIR/" "$CRAFT_PART_SRC/"
       # git worktrees / shallow exports may not have a valid .git; fall back for snap version metadata.
       ver="$(git describe --tags --always 2>/dev/null || echo 0+unknown)"
       craftctl set version="$ver"
