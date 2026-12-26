@@ -251,5 +251,123 @@ defmodule RemoteChain.RPCCacheTest do
 
       assert RemoteChain.Cache.get(state.cache, key) == nil
     end
+
+    test "caches latest block_number in persistent_term and clears it on reset_block_number" do
+      cache = Lru.new(10)
+      {:ok, pid} = GenServer.start_link(RemoteChain.RPCCache, {Chains.Anvil, cache})
+
+      on_exit(fn -> RemoteChain.RPCCache.erase_cached_block_number(Chains.Anvil) end)
+
+      send(pid, {{RemoteChain.NodeProxy, Chains.Anvil}, :block_number, 250, nil})
+      _ = :sys.get_state(pid)
+      assert RemoteChain.RPCCache.cached_block_number(Chains.Anvil) == 250
+
+      GenServer.cast(pid, :reset_block_number)
+      _ = :sys.get_state(pid)
+      assert RemoteChain.RPCCache.cached_block_number(Chains.Anvil) == nil
+    end
+  end
+
+  describe "should_refresh_cached?/4" do
+    setup do
+      prev = RemoteChain.RPCCache.cached_block_number(Chains.Base)
+      RemoteChain.RPCCache.set_cached_block_number(Chains.Base, 1_000)
+
+      on_exit(fn ->
+        if is_integer(prev) do
+          RemoteChain.RPCCache.set_cached_block_number(Chains.Base, prev)
+        else
+          RemoteChain.RPCCache.erase_cached_block_number(Chains.Base)
+        end
+      end)
+
+      :ok
+    end
+
+    test "never refreshes eth_chainId" do
+      refute RemoteChain.RPCCache.should_refresh_cached?(Chains.Base, "eth_chainId", [])
+    end
+
+    test "never refreshes non-empty eth_getCode results" do
+      refute RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_getCode",
+               ["0x1234", "0x3e8"],
+               %{"result" => "0x6080604052"}
+             )
+
+      assert RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_getCode",
+               ["0x1234", "0x3e8"],
+               %{"result" => "0x"}
+             )
+    end
+
+    test "stops refreshing pinned historical blocks older than 16 blocks" do
+      # 1000 - 983 = 17 > 16 (immutable)
+      refute RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_getBlockByNumber",
+               [Integer.to_string(983, 16) |> then(&("0x" <> &1)), false]
+             )
+
+      refute RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_getStorageAt",
+               ["0xaddr", "0xslot", "0x" <> Integer.to_string(900, 16)]
+             )
+
+      refute RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_call",
+               [%{to: "0xaddr", data: "0x"}, "0x" <> Integer.to_string(950, 16)]
+             )
+    end
+
+    test "still refreshes blocks within the 16-block reorg window and non-pinned params" do
+      # 1000 - 984 = 16 <= 16 (inside reorg window)
+      assert RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_getBlockByNumber",
+               ["0x" <> Integer.to_string(984, 16), false]
+             )
+
+      assert RemoteChain.RPCCache.should_refresh_cached?(
+               Chains.Base,
+               "eth_call",
+               [%{to: "0xaddr", data: "0x"}, "latest"]
+             )
+    end
+  end
+
+  describe "last_change_window/2" do
+    test "scales blocks_per_hour and bucket by chain block interval" do
+      # Base: 2s blocks -> 1800 blocks/hour, bucket of 6 blocks (12s)
+      assert RemoteChain.RPCCache.last_change_window(Chains.Base, 107) == {102, 1_800}
+
+      # Moonbeam: 6s blocks -> 600 blocks/hour, bucket of 2 blocks (12s)
+      assert RemoteChain.RPCCache.last_change_window(Chains.Moonbeam, 107) == {106, 600}
+    end
+  end
+
+  describe "should_spawn_optimistic_cache?/3" do
+    test "skips spawning for non-Diode chains when the block is already cached" do
+      cache = Lru.new(10)
+      key = RemoteChain.RPCCache.cache_key(Chains.Base, "eth_getBlockByNumber", ["0x5f", false])
+
+      assert RemoteChain.RPCCache.should_spawn_optimistic_cache?(cache, Chains.Base, 95)
+
+      cache = RemoteChain.Cache.put(cache, key, %{"result" => %{"number" => "0x5f"}})
+      refute RemoteChain.RPCCache.should_spawn_optimistic_cache?(cache, Chains.Base, 95)
+    end
+
+    test "always spawns for Diode chains so getblockheader2 can be cached" do
+      cache = Lru.new(10)
+      key = RemoteChain.RPCCache.cache_key(Chains.Diode, "eth_getBlockByNumber", ["0x5f", false])
+      cache = RemoteChain.Cache.put(cache, key, %{"result" => %{"number" => "0x5f"}})
+
+      assert RemoteChain.RPCCache.should_spawn_optimistic_cache?(cache, Chains.Diode, 95)
+    end
   end
 end

@@ -64,4 +64,28 @@ defmodule Chains.BaseTest do
     assert function_exported?(Contract.Registry, :relay_withdraw_tx, 2)
     assert function_exported?(Contract.Registry, :end_epoch_for_fleet_tx, 2)
   end
+
+  test "Chains.Base.additional_endpoints includes verified public WSS and HTTP endpoints" do
+    endpoints = Chains.Base.additional_endpoints()
+
+    for wss <- [
+          "wss://base-rpc.publicnode.com",
+          "wss://base.gateway.tenderly.co",
+          "wss://base.drpc.org",
+          "wss://base-rpc.blockreq.com/v1/rpc/public"
+        ] do
+      assert wss in endpoints
+    end
+
+    for http <- [
+          "https://mainnet.base.org",
+          "https://base-rpc.publicnode.com",
+          "https://base.drpc.org",
+          "https://base.gateway.tenderly.co",
+          "https://base-rpc.blockreq.com/v1/rpc/public",
+          "https://base.public.blockpi.network/v1/rpc/public"
+        ] do
+      assert http in endpoints
+    end
+  end
 end

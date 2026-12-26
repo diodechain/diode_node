@@ -264,8 +264,24 @@ defmodule Chains.Base do
   def epoch_block(epoch), do: Chains.epoch_block(__MODULE__, epoch)
   def epoch_duration(), do: 2_592_000
   def chain_prefix(), do: "base"
-  def rpc_endpoints(), do: RemoteChain.ChainList.rpc_endpoints(__MODULE__)
-  def ws_endpoints(), do: RemoteChain.ChainList.ws_endpoints(__MODULE__)
+
+  def additional_endpoints() do
+    ~w(
+      wss://base-rpc.publicnode.com
+      wss://base.gateway.tenderly.co
+      wss://base.drpc.org
+      wss://base-rpc.blockreq.com/v1/rpc/public
+      https://mainnet.base.org
+      https://base-rpc.publicnode.com
+      https://base.drpc.org
+      https://base.gateway.tenderly.co
+      https://base-rpc.blockreq.com/v1/rpc/public
+      https://base.public.blockpi.network/v1/rpc/public
+    )
+  end
+
+  def rpc_endpoints(), do: RemoteChain.ChainList.rpc_endpoints(__MODULE__, additional_endpoints())
+  def ws_endpoints(), do: RemoteChain.ChainList.ws_endpoints(__MODULE__, additional_endpoints())
   def registry_address(), do: Base16.decode("0xfbfAF5BfF947869490C05d949c1BA5e260D6bd6E")
   def developer_fleet_address(), do: Base16.decode("0x5c6ED819886b77017baAf81ef0E7abEAcb17bD1D")
   def transaction_hash(), do: &Hash.keccak_256/1

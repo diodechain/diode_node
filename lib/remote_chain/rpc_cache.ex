@@ -19,6 +19,7 @@ defmodule RemoteChain.RPCCache do
   ]
 
   @refresh_debounce_ms :timer.seconds(10)
+  @reorg_window 16
 
   def start_link([chain, cache]) do
     chain = normalize_chain(chain)
@@ -76,6 +77,78 @@ defmodule RemoteChain.RPCCache do
       refresh_debounce_ms()
     )
   end
+
+  @doc false
+  def cached_block_number(chain) do
+    :persistent_term.get({__MODULE__, :block_number, normalize_chain(chain)}, nil)
+  end
+
+  @doc false
+  def set_cached_block_number(chain, block_number)
+      when is_integer(block_number) do
+    :persistent_term.put({__MODULE__, :block_number, normalize_chain(chain)}, block_number)
+  end
+
+  @doc false
+  def erase_cached_block_number(chain) do
+    :persistent_term.erase({__MODULE__, :block_number, normalize_chain(chain)})
+  end
+
+  @doc false
+  def should_refresh_cached?(chain, method, params, result \\ nil)
+
+  def should_refresh_cached?(_chain, "eth_chainId", _params, _result), do: false
+
+  def should_refresh_cached?(_chain, "eth_getCode", _params, %{"result" => code})
+      when is_binary(code) and code not in ["", "0x"],
+      do: false
+
+  def should_refresh_cached?(chain, method, params, _result) do
+    case pinned_block_number(method, params) do
+      nil ->
+        true
+
+      block_num ->
+        case cached_block_number(chain) do
+          current when is_integer(current) -> current - block_num <= @reorg_window
+          _ -> true
+        end
+    end
+  end
+
+  defp pinned_block_number("eth_getBlockByNumber", [block, _with_tx]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number("eth_getStorageAt", [_addr, _slot, block]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number("eth_call", [_opts, block]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number("eth_getBalance", [_addr, block]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number("eth_getTransactionCount", [_addr, block]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number("eth_getCode", [_addr, block]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number("eth_getStorage", [_addr, block]),
+    do: parse_pinned_block(block)
+
+  defp pinned_block_number(_method, _params), do: nil
+
+  defp parse_pinned_block(block) when is_integer(block), do: block
+
+  defp parse_pinned_block("0x" <> hex) do
+    case Integer.parse(hex, 16) do
+      {num, ""} -> num
+      _ -> nil
+    end
+  end
+
+  defp parse_pinned_block(_), do: nil
 
   defp normalize_chain(chain), do: RemoteChain.chainimpl(chain)
 
@@ -287,10 +360,16 @@ defmodule RemoteChain.RPCCache do
     end
   end
 
+  @doc false
+  def last_change_window(chain, block) do
+    interval = max(chain.expected_block_intervall(), 1)
+    blocks_per_hour = div(3600, interval)
+    bucket = max(div(12, interval), 2)
+    {div(block, bucket) * bucket, blocks_per_hour}
+  end
+
   defp get_last_change_other(chain, address, block) do
-    # Assuming 12s block time for moonbeam
-    blocks_per_hour = div(3600, 6)
-    block = div(block, 2) * 2
+    {block, blocks_per_hour} = last_change_window(chain, block)
 
     # `ChangeTracker.sol` slot for signaling: 0x1e4717b2dc5dfd7f487f2043bfe9999372d693bf4d9c51b5b84f1377939cd487
     rpc!(chain, "eth_getStorageAt", [
@@ -375,7 +454,7 @@ defmodule RemoteChain.RPCCache do
         rpc_direct(cache, chain, method, params)
 
       result ->
-        if :rand.uniform() < 0.1 do
+        if should_refresh_cached?(chain, method, params, result) and :rand.uniform() < 0.1 do
           schedule_refresh(chain, method, params)
         end
 
@@ -482,7 +561,8 @@ defmodule RemoteChain.RPCCache do
     {:noreply, send_request(method, params, nil, state)}
   end
 
-  def handle_cast(:reset_block_number, state = %RPCCache{}) do
+  def handle_cast(:reset_block_number, state = %RPCCache{chain: chain}) do
+    erase_cached_block_number(chain)
     # Leave block_number_requests as is - they will get the new block when NodeProxy sends it
     {:noreply, %RPCCache{state | block_number: nil}}
   end
@@ -537,12 +617,16 @@ defmodule RemoteChain.RPCCache do
     end
 
     cache = inject_block_header(cache, chain, block_number, header)
+    set_cached_block_number(chain, block_number)
 
     # for development nodes we need to ensure block_number > 0 (genesis)
     # to prevent block-reorgs from causing issues we're doing 5 blocks delay
     if optimistic_caching?() and block_number > 5 do
-      block_number = block_number - 5
-      spawn(__MODULE__, :optimistic_block_cache, [block_number, chain])
+      optimistic_block = block_number - 5
+
+      if should_spawn_optimistic_cache?(cache, chain, optimistic_block) do
+        spawn(__MODULE__, :optimistic_block_cache, [optimistic_block, chain])
+      end
     end
 
     {:noreply,
@@ -660,12 +744,36 @@ defmodule RemoteChain.RPCCache do
 
   def inject_block_header(cache, _chain, _block_number, _header), do: cache
 
+  @doc false
+  def should_spawn_optimistic_cache?(cache, chain, block_number) do
+    chain = normalize_chain(chain)
+
+    if diode?(chain) do
+      true
+    else
+      key =
+        cache_key(chain, "eth_getBlockByNumber", [normalize_block(chain, block_number), false])
+
+      Cache.get(cache, key) == nil
+    end
+  end
+
   def optimistic_block_cache(block_number, chain) do
+    chain = normalize_chain(chain)
+
     if diode?(chain) do
       rpc(chain, "dio_edgev2", [Base16.encode(Rlp.encode!(["getblockheader2", block_number]))])
-    end
+      get_block_by_number(chain, block_number)
+    else
+      cache = GenServerDbg.call(name(chain), :cache, @default_timeout)
+      params = normalize_args(chain, "eth_getBlockByNumber", [block_number, false])
 
-    get_block_by_number(chain, block_number)
+      if Cache.get(cache, cache_key(chain, "eth_getBlockByNumber", params)) == nil do
+        rpc_direct(cache, chain, "eth_getBlockByNumber", params)
+      else
+        :ok
+      end
+    end
   end
 
   def resolve_block(chain, "latest"), do: block_number(chain)
