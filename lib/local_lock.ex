@@ -31,13 +31,31 @@ defmodule LocalLock do
     end
   end
 
-  defp ensure_started() do
+  @doc false
+  def ensure_started(supervisor_pid \\ Process.whereis(Diode.Supervisor)) do
     case Process.whereis(__MODULE__) do
       nil ->
-        case GenServer.start(__MODULE__, [], name: __MODULE__, hibernate_after: 5_000) do
-          {:ok, _pid} -> :ok
-          {:error, {:already_started, _pid}} -> :ok
+        if is_nil(supervisor_pid) do
+          case GenServer.start(__MODULE__, [], name: __MODULE__, hibernate_after: 5_000) do
+            {:ok, _pid} -> :ok
+            {:error, {:already_started, _pid}} -> :ok
+          end
+        else
+          wait_for_supervised(20)
         end
+
+      _pid ->
+        :ok
+    end
+  end
+
+  defp wait_for_supervised(0), do: :ok
+
+  defp wait_for_supervised(retries) do
+    case Process.whereis(__MODULE__) do
+      nil ->
+        Process.sleep(10)
+        wait_for_supervised(retries - 1)
 
       _pid ->
         :ok

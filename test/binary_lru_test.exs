@@ -151,4 +151,47 @@ defmodule BinaryLRUTest do
     assert Enum.all?(results, &(&1 == "computed"))
     assert :atomics.get(counter, 1) == 1
   end
+
+  test "stale put cast after flush or replace does not inflate memory_size" do
+    b_size = byte_size(:zlib.zip(<<0, "bvalue"::binary>>))
+    c_size = byte_size(:zlib.zip(<<0, "cvalue"::binary>>))
+    a2_size = byte_size(:zlib.zip(<<0, "avalue2"::binary>>))
+
+    lru = BinaryLRU.new(:test_stale_put, c_size + a2_size)
+    pid = Process.whereis(:test_stale_put)
+
+    BinaryLRU.insert(lru, "a", "avalue")
+    assert BinaryLRU.size(lru) == 1
+
+    hashed_a = :crypto.hash(:sha256, :erlang.term_to_binary("a"))
+    [{^hashed_a, stale_seq, stale_data}] = :ets.lookup(lru.ets_table, hashed_a)
+    stale_size = byte_size(stale_data)
+
+    BinaryLRU.flush(lru)
+    assert BinaryLRU.size(lru) == 0
+    assert BinaryLRU.memory_size(lru) == 0
+
+    # Simulate a :put cast arriving after flush removed the ETS entry
+    GenServer.cast(pid, {:put, hashed_a, stale_seq, stale_size})
+    assert BinaryLRU.size(lru) == 0
+    assert BinaryLRU.memory_size(lru) == 0
+
+    # Subsequent inserts must account accurately and not evict prematurely
+    BinaryLRU.insert(lru, "b", "bvalue")
+    BinaryLRU.insert(lru, "c", "cvalue")
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == b_size + c_size
+    assert BinaryLRU.get(lru, "b") == "bvalue"
+    assert BinaryLRU.get(lru, "c") == "cvalue"
+
+    # Simulate a stale :put cast arriving after key "a" was replaced with a newer seq
+    BinaryLRU.insert(lru, "a", "avalue2")
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == c_size + a2_size
+
+    GenServer.cast(pid, {:put, hashed_a, stale_seq, stale_size})
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == c_size + a2_size
+    assert BinaryLRU.get(lru, "a") == "avalue2"
+  end
 end

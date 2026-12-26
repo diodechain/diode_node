@@ -123,16 +123,22 @@ defmodule BinaryLRU do
   @impl GenServer
   def handle_cast(
         {:put, hashed_key, seq, size},
-        state = %BinaryLRU{current_size: current_size, key_queue: key_queue}
+        state = %BinaryLRU{current_size: current_size, key_queue: key_queue, ets_table: ets_table}
       ) do
-    current_size = current_size + size
-    key_queue = :queue.in({hashed_key, seq, size}, key_queue)
+    case :ets.lookup(ets_table, hashed_key) do
+      [{^hashed_key, ^seq, _data}] ->
+        current_size = current_size + size
+        key_queue = :queue.in({hashed_key, seq, size}, key_queue)
 
-    state =
-      %BinaryLRU{state | current_size: current_size, key_queue: key_queue}
-      |> reduce()
+        state =
+          %BinaryLRU{state | current_size: current_size, key_queue: key_queue}
+          |> reduce()
 
-    {:noreply, state}
+        {:noreply, state}
+
+      _other ->
+        {:noreply, state}
+    end
   end
 
   def handle_cast(

@@ -11,18 +11,15 @@ defmodule TicketStoreInitTest do
   @too_many_bytes 1024 * 1024 * 1024 * 1024 * 1024 + 1
 
   setup do
+    id = System.unique_integer([:positive])
+    store_name = :"ticketstore_init_test_#{id}"
+    ets_table = :"ticketstore_ets_test_#{id}"
+    usage_table = :"ticketstore_usage_test_#{id}"
+    value_cache_table = :"ticketstore_value_cache_test_#{id}"
+
     prev_conn = :persistent_term.get(Db.Tickets, :undefined)
-    prev_pid = Process.whereis(TicketStore)
 
-    if prev_pid do
-      GenServer.stop(prev_pid, :normal)
-    end
-
-    cleanup_ets_tables()
-
-    tmp_dir =
-      Path.join(System.tmp_dir!(), "ticketstore_init_test_#{System.unique_integer([:positive])}")
-
+    tmp_dir = Path.join(System.tmp_dir!(), "ticketstore_init_test_#{id}")
     File.mkdir_p!(tmp_dir)
     db_path = Path.join(tmp_dir, "tickets.sq3")
 
@@ -31,11 +28,11 @@ defmodule TicketStoreInitTest do
     TicketSql.init()
 
     on_exit(fn ->
-      if pid = Process.whereis(TicketStore) do
+      if pid = Process.whereis(store_name) do
         GenServer.stop(pid, :normal)
       end
 
-      cleanup_ets_tables()
+      cleanup_ets_tables([ets_table, usage_table, value_cache_table])
       Exqlite.Sqlite3.close(conn)
       File.rm_rf!(tmp_dir)
 
@@ -45,10 +42,17 @@ defmodule TicketStoreInitTest do
       end
     end)
 
-    :ok
+    {:ok,
+     store_opts: [
+       name: store_name,
+       ets_table: ets_table,
+       usage_table: usage_table,
+       value_cache_table: value_cache_table
+     ]}
   end
 
-  test "TicketStore starts hibernated with a small heap and deletes too_many_bytes tickets per epoch" do
+  test "TicketStore starts hibernated with a small heap and deletes too_many_bytes tickets per epoch",
+       %{store_opts: store_opts} do
     wallet1 = Wallet.new()
     wallet2 = Wallet.new()
     fleet = <<1::160>>
@@ -62,7 +66,7 @@ defmodule TicketStoreInitTest do
     Enum.each([good_epoch_1, bad_epoch_1, bad_epoch_2, good_epoch_2], &TicketSql.put_ticket/1)
     assert TicketSql.epochs() == [100, 101]
 
-    {:ok, pid} = TicketStore.start_link([])
+    {:ok, pid} = TicketStore.start_link(store_opts)
 
     # Give the BEAM a moment to complete post-init hibernation
     Process.sleep(20)
@@ -94,8 +98,8 @@ defmodule TicketStoreInitTest do
     |> Ticket.with_device_address(Wallet.address!(wallet))
   end
 
-  defp cleanup_ets_tables() do
-    for table <- [TicketStore, :device_usage_tracker, :ticket_value_cache] do
+  defp cleanup_ets_tables(tables) do
+    for table <- tables do
       if :ets.info(table) != :undefined do
         :ets.delete(table)
       end

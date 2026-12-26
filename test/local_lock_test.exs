@@ -2,7 +2,7 @@
 # Copyright 2021-2024 Diode
 # Licensed under the Diode License, Version 1.1
 defmodule LocalLockTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   test "enforces mutual exclusion across concurrent tasks" do
     key = {:mutex, System.unique_integer([:positive])}
@@ -125,6 +125,28 @@ defmodule LocalLockTest do
 
     assert Task.await(task_a, 2_000) == :a_done
     assert Task.await(task_b, 2_000) == :b_done
+  end
+
+  test "ensure_started does not spawn an unsupervised process when supervisor is alive" do
+    if pid = Process.whereis(LocalLock) do
+      # Only stop LocalLock in isolated --no-start tests where no supervisor owns it
+      if is_nil(Process.whereis(Diode.Supervisor)) do
+        GenServer.stop(pid, :normal)
+      end
+    end
+
+    if is_nil(Process.whereis(LocalLock)) do
+      assert :ok = LocalLock.ensure_started(self())
+      assert Process.whereis(LocalLock) == nil
+
+      assert :ok = LocalLock.ensure_started(nil)
+      assert is_pid(Process.whereis(LocalLock))
+    else
+      # Under a live supervisor, ensure_started is a no-op and preserves the supervised pid
+      supervised_pid = Process.whereis(LocalLock)
+      assert :ok = LocalLock.ensure_started(Process.whereis(Diode.Supervisor))
+      assert Process.whereis(LocalLock) == supervised_pid
+    end
   end
 
   defp update_max(ref, val) do
