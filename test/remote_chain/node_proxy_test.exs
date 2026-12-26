@@ -1432,6 +1432,45 @@ defmodule RemoteChain.NodeProxyTest do
       assert_receive {^ref, %{"error" => %{"code" => 3, "message" => "revert"}}}, 1_000
     end
 
+    test "run_http_fallback continues past {:ok, nil} and returns next non-nil result" do
+      from = {self(), make_ref()}
+      ref = elem(from, 1)
+
+      rpc_fun = fn
+        "https://lagging.example", _, _ -> {:ok, nil}
+        "https://synced.example", _, _ -> {:ok, %{"number" => "0x100"}}
+      end
+
+      NodeProxy.run_http_fallback(
+        ["https://lagging.example", "https://synced.example"],
+        "eth_getBlockByNumber",
+        ["0x100", false],
+        from,
+        {:error, :disconnect},
+        rpc_fun
+      )
+
+      assert_receive {^ref, %{"result" => %{"number" => "0x100"}}}, 1_000
+    end
+
+    test "run_http_fallback replies with nil result when all endpoints return {:ok, nil}" do
+      from = {self(), make_ref()}
+      ref = elem(from, 1)
+
+      rpc_fun = fn _, _, _ -> {:ok, nil} end
+
+      NodeProxy.run_http_fallback(
+        ["https://a.example", "https://b.example"],
+        "eth_getBlockByNumber",
+        ["0x100", false],
+        from,
+        {:error, :disconnect},
+        rpc_fun
+      )
+
+      assert_receive {^ref, %{"result" => nil}}, 1_000
+    end
+
     test "send_request falls back to HTTP for read-only calls when WS send fails and no retry peer exists" do
       defmodule FallbackRpcPlug do
         import Plug.Conn

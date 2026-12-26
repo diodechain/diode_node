@@ -692,6 +692,9 @@ defmodule RemoteChain.NodeProxy do
     result =
       Enum.reduce_while(endpoints, nil, fn url, acc ->
         case rpc_fun.(url, method, params) do
+          {:ok, nil} ->
+            {:cont, %{"jsonrpc" => "2.0", "id" => 1, "result" => nil}}
+
           {:ok, value} ->
             {:halt, %{"jsonrpc" => "2.0", "id" => 1, "result" => value}}
 
