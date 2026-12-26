@@ -25,6 +25,59 @@ defmodule Chains.EpochBlockTest do
     end
   end
 
+  describe "epoch_block_with_hint/5 (pruned-history safe)" do
+    test "finds epoch boundary near peak without touching pruned low blocks" do
+      earliest = 62_000_000
+      peak = 75_600_000
+      base_ts = 1_650_000_000
+
+      blocktime = fn n ->
+        if n < earliest do
+          raise "RPC error: pruned history unavailable: requested #{n}, earliest available #{earliest}"
+        end
+
+        base_ts + n * 2
+      end
+
+      peak_ts = blocktime.(peak)
+      # Target inside the available window (~6.6M blocks behind peak).
+      target = base_ts + 69_000_000 * 2
+      assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 2) == 69_000_000
+    end
+
+    test "clamps cleanly when stepping into pruned history below earliest available block" do
+      earliest = 62_000_000
+      peak = 75_600_000
+      base_ts = 1_650_000_000
+
+      blocktime = fn n ->
+        if n < earliest do
+          raise "RPC error: pruned history unavailable: requested #{n}, earliest available #{earliest}"
+        end
+
+        base_ts + n * 2
+      end
+
+      peak_ts = blocktime.(peak)
+      target = base_ts + 61_999_000 * 2
+      assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 2) == earliest
+    end
+
+    test "handles drifted block interval via exponential bracketing" do
+      blocktime = fn
+        n when n <= 100 -> n * 12
+        n -> 100 * 12 + (n - 100) * 6
+      end
+
+      peak = 20_000
+      peak_ts = blocktime.(peak)
+
+      # Estimate with interval=2 will be way off, exponential bracket must still find exact block 5000.
+      target = blocktime.(5_000)
+      assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 2) == 5_000
+    end
+  end
+
   describe "epoch_block regression against Moonbeam ground truth" do
     test "production regression: epoch 675 first block is not the previously wrong height" do
       blocktime = GroundTruth.blocktime_fun()
