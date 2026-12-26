@@ -76,6 +76,68 @@ defmodule Chains.EpochBlockTest do
       target = blocktime.(5_000)
       assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 2) == 5_000
     end
+
+    test "handles downward expansion reaching lo <= 1 on a pruned node" do
+      earliest = 500
+      peak = 5_000
+      base_ts = 1_650_000_000
+
+      blocktime = fn n ->
+        if n < earliest do
+          raise "RPC error: pruned history unavailable: requested #{n}, earliest available #{earliest}"
+        end
+
+        base_ts + n * 2
+      end
+
+      peak_ts = blocktime.(peak)
+      # Target is older than earliest available block, so expand_lo hits lo <= 1.
+      target = base_ts + 200 * 2
+      assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 2) == earliest
+    end
+
+    test "preserves valid range when expand_hi encounters concurrent pruning" do
+      # Simulate an RPC whose pruning window advances during expand_hi.
+      calls = :counters.new(1, [])
+      peak = 10_000
+      base_ts = 1_650_000_000
+
+      blocktime = fn n ->
+        count = :counters.get(calls, 1)
+        :counters.add(calls, 1, 1)
+
+        if count == 1 and n > 2_000 do
+          raise "RPC error: pruned history unavailable: requested #{n}, earliest available 1500"
+        end
+
+        base_ts + n * 2
+      end
+
+      peak_ts = base_ts + peak * 2
+      # Estimate starts low (interval=10), expands upward, hits transient prune on step 1,
+      # and must still locate target 1800 without discarding [1500, 10000].
+      target = base_ts + 1_800 * 2
+      assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 10) == 1_800
+    end
+
+    test "binary searches past generic pruned-history errors lacking earliest block number" do
+      earliest = 62_000_000
+      peak = 75_600_000
+      base_ts = 1_650_000_000
+
+      blocktime = fn n ->
+        if n < earliest do
+          raise "RPC error: pruned history unavailable"
+        end
+
+        base_ts + n * 2
+      end
+
+      peak_ts = blocktime.(peak)
+      # Estimate lands in pruned zone without an "earliest available N" hint.
+      target = base_ts + 61_999_000 * 2
+      assert Chains.epoch_block_with_hint(blocktime, target, peak, peak_ts, 2) == earliest
+    end
   end
 
   describe "epoch_block regression against Moonbeam ground truth" do

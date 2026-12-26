@@ -37,10 +37,19 @@ defmodule Chains do
   defp first_block_at_or_after_timestamp_loop(blocktime_fun, target, lo, hi) when lo < hi do
     mid = div(lo + hi, 2)
 
-    if blocktime_fun.(mid) < target do
-      first_block_at_or_after_timestamp_loop(blocktime_fun, target, mid + 1, hi)
-    else
-      first_block_at_or_after_timestamp_loop(blocktime_fun, target, lo, mid)
+    case safe_blocktime(blocktime_fun, mid) do
+      {:ok, ts} when ts < target ->
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, mid + 1, hi)
+
+      {:ok, _ts} ->
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, lo, mid)
+
+      {:pruned, {:earliest, min_block}} ->
+        next_lo = min(max(mid + 1, min_block), hi)
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, next_lo, hi)
+
+      {:pruned, :unknown} ->
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, mid + 1, hi)
     end
   end
 
@@ -71,9 +80,12 @@ defmodule Chains do
       {:ok, _ts} ->
         expand_lo(blocktime_fun, target, max(1, est - 1024), est, 2048)
 
-      {:pruned, min_block} ->
+      {:pruned, {:earliest, min_block}} ->
         lo = min_block |> max(1) |> min(peak)
         {lo, peak}
+
+      {:pruned, :unknown} ->
+        {min(est + 1, peak), peak}
     end
   end
 
@@ -87,8 +99,11 @@ defmodule Chains do
       {:ok, _ts} ->
         {lo, hi}
 
-      {:pruned, _min_block} ->
-        {hi, peak}
+      {:pruned, {:earliest, min_block}} ->
+        {min(max(lo, min_block), peak), peak}
+
+      {:pruned, :unknown} ->
+        {lo, peak}
     end
   end
 
@@ -102,8 +117,11 @@ defmodule Chains do
       {:ok, _ts} ->
         {lo, hi}
 
-      {:pruned, min_block} ->
+      {:pruned, {:earliest, min_block}} ->
         {max(1, min(min_block, hi)), hi}
+
+      {:pruned, :unknown} ->
+        {lo, hi}
     end
   end
 
@@ -114,13 +132,10 @@ defmodule Chains do
       msg = Exception.message(e)
 
       if String.contains?(msg, "pruned history") or String.contains?(msg, "earliest available") do
-        min_block =
-          case Regex.run(~r/earliest available (\d+)/, msg) do
-            [_, digits] -> String.to_integer(digits)
-            _ -> block + 1
-          end
-
-        {:pruned, min_block}
+        case Regex.run(~r/earliest available (\d+)/, msg) do
+          [_, digits] -> {:pruned, {:earliest, String.to_integer(digits)}}
+          _ -> {:pruned, :unknown}
+        end
       else
         reraise e, __STACKTRACE__
       end
