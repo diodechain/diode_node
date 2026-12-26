@@ -704,7 +704,14 @@ defmodule RemoteChain.NodeProxy do
                 {:halt, %{"jsonrpc" => "2.0", "id" => 1, "error" => error}}
 
               is_map(error) and Map.has_key?(error, "code") ->
-                {:cont, %{"jsonrpc" => "2.0", "id" => 1, "error" => error}}
+                next_acc =
+                  if match?(%{"result" => nil}, acc) do
+                    acc
+                  else
+                    %{"jsonrpc" => "2.0", "id" => 1, "error" => error}
+                  end
+
+                {:cont, next_acc}
 
               true ->
                 {:cont, acc}

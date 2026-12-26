@@ -1471,6 +1471,30 @@ defmodule RemoteChain.NodeProxyTest do
       assert_receive {^ref, %{"result" => nil}}, 1_000
     end
 
+    test "run_http_fallback preserves earlier {:ok, nil} when a later endpoint returns a JSON-RPC error" do
+      from = {self(), make_ref()}
+      ref = elem(from, 1)
+
+      rpc_fun = fn
+        "https://nil.example", _, _ ->
+          {:ok, nil}
+
+        "https://err.example", _, _ ->
+          {:error, %{"code" => -32005, "message" => "rate limit exceeded"}}
+      end
+
+      NodeProxy.run_http_fallback(
+        ["https://nil.example", "https://err.example"],
+        "eth_getBlockByNumber",
+        ["0x100", false],
+        from,
+        {:error, :disconnect},
+        rpc_fun
+      )
+
+      assert_receive {^ref, %{"jsonrpc" => "2.0", "id" => 1, "result" => nil}}, 1_000
+    end
+
     test "send_request falls back to HTTP for read-only calls when WS send fails and no retry peer exists" do
       defmodule FallbackRpcPlug do
         import Plug.Conn
