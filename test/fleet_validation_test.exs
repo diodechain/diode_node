@@ -3,8 +3,10 @@
 # Licensed under the Diode License, Version 1.1
 defmodule FleetValidationTest do
   use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
 
   alias DiodeClient.{ABI, Object.TicketV2, Wallet}
+  alias Model.Ets
   import TicketV2, only: [ticketv2: 1]
 
   @base_id Chains.Base.chain_id()
@@ -214,5 +216,58 @@ defmodule FleetValidationTest do
 
     assert :ok = FleetValidation.ensure_valid(ticket)
     assert Model.FleetSql.get(@base_id, fleet).registry_checked_at == 0
+  end
+
+  test "ensure_valid throttles repeated invalid fleet warnings within the refresh window" do
+    fleet = Chains.Base.developer_fleet_address()
+    now = System.os_time(:second)
+    reason = "unknown fleet"
+    warn_key = {:fleet_validation_warn, @base_id, fleet, reason}
+    Ets.remove(Diode, warn_key)
+
+    on_exit(fn -> Ets.remove(Diode, warn_key) end)
+
+    Model.FleetSql.upsert(%{
+      chain_id: @base_id,
+      fleet: fleet,
+      is_contract: 1,
+      registry_exists: 0,
+      stake: 0,
+      contract_checked_at: now,
+      registry_checked_at: 0,
+      stake_checked_at: 0
+    })
+
+    Application.put_env(:diode, :fleet_validation_registry_fn, fn _chain_id, _fleet ->
+      %{
+        exists: 0,
+        currentBalance: 0,
+        withdrawRequestSize: 0,
+        withdrawableBalance: 0,
+        currentEpoch: 0,
+        score: 0
+      }
+    end)
+
+    ticket =
+      ticketv2(
+        chain_id: @base_id,
+        server_id: Wallet.address!(Diode.wallet()),
+        fleet_contract: fleet,
+        total_connections: 1,
+        total_bytes: 4096,
+        local_address: "fleet_validation_test",
+        epoch: 1,
+        device_signature: <<0::520>>
+      )
+
+    log =
+      capture_log(fn ->
+        assert :ok = FleetValidation.ensure_valid(ticket)
+        assert :ok = FleetValidation.ensure_valid(ticket)
+      end)
+
+    matches = Regex.scan(~r/Fleet validation failed on:/, log)
+    assert length(matches) == 1
   end
 end

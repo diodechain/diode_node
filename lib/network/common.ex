@@ -418,20 +418,66 @@ defmodule Network.Common do
         )
 
       {:error, :timeout} ->
-        callbacks.on_nodeid.(node_id)
-        {:stop, :timeout, state}
-
-      other ->
-        callbacks.on_nodeid.(node_id)
-
-        log(
+        handle_connect_failure(
           handler_module,
-          {node_id, address, port},
-          "Connection failed in ssl.connect(): #{inspect(other)}"
+          callbacks,
+          node_id,
+          address,
+          port,
+          {:error, :timeout},
+          :timeout,
+          state
         )
 
-        {:stop, :normal, state}
+      other ->
+        handle_connect_failure(
+          handler_module,
+          callbacks,
+          node_id,
+          address,
+          port,
+          other,
+          other,
+          state
+        )
     end
+  end
+
+  defp handle_connect_failure(
+         handler_module,
+         callbacks,
+         node_id,
+         address,
+         port,
+         ssl_error,
+         failure_reason,
+         state
+       ) do
+    callbacks.on_nodeid.(node_id)
+    notify_connect_failed(handler_module, callbacks, node_id, failure_reason)
+
+    log(
+      handler_module,
+      {node_id, address, port},
+      "Connection failed in ssl.connect(): #{inspect(ssl_error)}"
+    )
+
+    {:stop, :normal, state}
+  end
+
+  defp notify_connect_failed(handler_module, callbacks, node_id, reason) do
+    case Map.get(callbacks, :on_connect_failed) do
+      fun when is_function(fun, 2) ->
+        fun.(node_id, reason)
+
+      _ ->
+        if Code.ensure_loaded?(handler_module) and
+             function_exported?(handler_module, :on_connect_failed, 2) do
+          handler_module.on_connect_failed(node_id, reason)
+        end
+    end
+
+    :ok
   end
 
   def set_keepalive({:unix, :linux}, socket) do
