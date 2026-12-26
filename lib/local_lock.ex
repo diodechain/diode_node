@@ -35,18 +35,26 @@ defmodule LocalLock do
   def ensure_started(supervisor_pid \\ Process.whereis(Diode.Supervisor)) do
     case Process.whereis(__MODULE__) do
       nil ->
-        if is_nil(supervisor_pid) do
+        if is_pid(supervisor_pid) and supervised_by?(supervisor_pid) do
+          wait_for_supervised(20)
+        else
           case GenServer.start(__MODULE__, [], name: __MODULE__, hibernate_after: 5_000) do
             {:ok, _pid} -> :ok
             {:error, {:already_started, _pid}} -> :ok
           end
-        else
-          wait_for_supervised(20)
         end
 
       _pid ->
         :ok
     end
+  end
+
+  defp supervised_by?(sup) do
+    sup
+    |> Supervisor.which_children()
+    |> Enum.any?(&match?({LocalLock, _, _, _}, &1))
+  catch
+    :exit, _ -> false
   end
 
   defp wait_for_supervised(0), do: :ok

@@ -164,7 +164,7 @@ defmodule BinaryLRUTest do
     assert BinaryLRU.size(lru) == 1
 
     hashed_a = :crypto.hash(:sha256, :erlang.term_to_binary("a"))
-    [{^hashed_a, stale_seq, stale_data}] = :ets.lookup(lru.ets_table, hashed_a)
+    [{^hashed_a, stale_seq, stale_data, true}] = :ets.lookup(lru.ets_table, hashed_a)
     stale_size = byte_size(stale_data)
 
     BinaryLRU.flush(lru)
@@ -193,5 +193,32 @@ defmodule BinaryLRUTest do
     assert BinaryLRU.size(lru) == 2
     assert BinaryLRU.memory_size(lru) == c_size + a2_size
     assert BinaryLRU.get(lru, "a") == "avalue2"
+  end
+
+  test "delete before put cast does not undercount memory_size" do
+    lru = BinaryLRU.new(:test_delete_before_put, 100)
+    pid = Process.whereis(:test_delete_before_put)
+
+    hashed_k = :crypto.hash(:sha256, :erlang.term_to_binary("raced"))
+    seq = :erlang.unique_integer([:monotonic])
+    data = :zlib.zip(<<0, "raced_value"::binary>>)
+    data_size = byte_size(data)
+
+    # Simulate do_put inserting into ETS (accounted? = false) before its :put cast arrives
+    assert true = :ets.insert_new(lru.ets_table, {hashed_k, seq, data, false})
+
+    # :delete runs before :put
+    GenServer.cast(pid, {:delete, hashed_k})
+    GenServer.cast(pid, {:put, hashed_k, seq, data_size})
+
+    assert BinaryLRU.size(lru) == 0
+    assert BinaryLRU.memory_size(lru) == 0
+    assert BinaryLRU.get(lru, "raced") == nil
+
+    # Subsequent puts track exact compressed byte size without negative drift
+    after_size = byte_size(:zlib.zip(<<0, "after"::binary>>))
+    BinaryLRU.insert(lru, "after", "after")
+    assert BinaryLRU.size(lru) == 1
+    assert BinaryLRU.memory_size(lru) == after_size
   end
 end

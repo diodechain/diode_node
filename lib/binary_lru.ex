@@ -58,7 +58,7 @@ defmodule BinaryLRU do
     hashed_key = hash_key(key)
 
     case :ets.lookup(ets_table, hashed_key) do
-      [{^hashed_key, _seq, data}] ->
+      [{^hashed_key, _seq, data, _accounted?}] ->
         case :zlib.unzip(data) do
           <<0, data::binary>> -> data
           <<1, data::binary>> -> :erlang.binary_to_term(data)
@@ -126,7 +126,8 @@ defmodule BinaryLRU do
         state = %BinaryLRU{current_size: current_size, key_queue: key_queue, ets_table: ets_table}
       ) do
     case :ets.lookup(ets_table, hashed_key) do
-      [{^hashed_key, ^seq, _data}] ->
+      [{^hashed_key, ^seq, _data, false}] ->
+        :ets.update_element(ets_table, hashed_key, {4, true})
         current_size = current_size + size
         key_queue = :queue.in({hashed_key, seq, size}, key_queue)
 
@@ -143,12 +144,14 @@ defmodule BinaryLRU do
 
   def handle_cast(
         {:delete, hashed_key},
-        state = %BinaryLRU{current_size: current_size}
+        state = %BinaryLRU{current_size: current_size, ets_table: ets_table}
       ) do
-    with [{^hashed_key, _seq, data}] <- :ets.lookup(state.ets_table, hashed_key) do
-      :ets.delete(state.ets_table, hashed_key)
-      {:noreply, %BinaryLRU{state | current_size: current_size - byte_size(data)}}
-    else
+    case :ets.lookup(ets_table, hashed_key) do
+      [{^hashed_key, _seq, data, accounted?}] ->
+        :ets.delete(ets_table, hashed_key)
+        new_size = if accounted?, do: current_size - byte_size(data), else: current_size
+        {:noreply, %BinaryLRU{state | current_size: new_size}}
+
       _other ->
         {:noreply, state}
     end
@@ -170,7 +173,7 @@ defmodule BinaryLRU do
       {{:value, {hashed_key, seq, size}}, queue} ->
         current_size =
           case :ets.lookup(ets_table, hashed_key) do
-            [{^hashed_key, ^seq, _data}] ->
+            [{^hashed_key, ^seq, _data, true}] ->
               :ets.delete(ets_table, hashed_key)
               current_size - size
 
@@ -192,7 +195,7 @@ defmodule BinaryLRU do
     seq = :erlang.unique_integer([:monotonic])
     data = :zlib.zip(value)
 
-    if :ets.insert_new(ets_table, {hashed_key, seq, data}) do
+    if :ets.insert_new(ets_table, {hashed_key, seq, data, false}) do
       GenServer.cast(pid, {:put, hashed_key, seq, byte_size(data)})
     end
   end

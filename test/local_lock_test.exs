@@ -127,7 +127,7 @@ defmodule LocalLockTest do
     assert Task.await(task_b, 2_000) == :b_done
   end
 
-  test "ensure_started does not spawn an unsupervised process when supervisor is alive" do
+  test "ensure_started only waits when supervisor actually manages LocalLock" do
     if pid = Process.whereis(LocalLock) do
       # Only stop LocalLock in isolated --no-start tests where no supervisor owns it
       if is_nil(Process.whereis(Diode.Supervisor)) do
@@ -136,11 +136,30 @@ defmodule LocalLockTest do
     end
 
     if is_nil(Process.whereis(LocalLock)) do
-      assert :ok = LocalLock.ensure_started(self())
-      assert Process.whereis(LocalLock) == nil
+      # Case 1: supervisor actually has a LocalLock child -> do not spawn unsupervised
+      stub_child = %{
+        id: LocalLock,
+        start: {Task, :start_link, [fn -> Process.sleep(:infinity) end]}
+      }
 
-      assert :ok = LocalLock.ensure_started(nil)
-      assert is_pid(Process.whereis(LocalLock))
+      {:ok, managing_sup} = Supervisor.start_link([stub_child], strategy: :one_for_one)
+
+      try do
+        assert :ok = LocalLock.ensure_started(managing_sup)
+        assert Process.whereis(LocalLock) == nil
+      after
+        Supervisor.stop(managing_sup, :normal)
+      end
+
+      # Case 2: empty supervisor (no_start: true) -> starts LocalLock cleanly
+      {:ok, empty_sup} = Supervisor.start_link([], strategy: :one_for_one)
+
+      try do
+        assert :ok = LocalLock.ensure_started(empty_sup)
+        assert is_pid(Process.whereis(LocalLock))
+      after
+        Supervisor.stop(empty_sup, :normal)
+      end
     else
       # Under a live supervisor, ensure_started is a no-op and preserves the supervised pid
       supervised_pid = Process.whereis(LocalLock)
