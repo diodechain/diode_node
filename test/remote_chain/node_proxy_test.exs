@@ -1282,5 +1282,246 @@ defmodule RemoteChain.NodeProxyTest do
 
       assert_receive {^ref, {:error, :disconnect}}, 1_000
     end
+
+    test "ensure_connections opens replacement endpoints even when cooled connections remain live" do
+      System.put_env(
+        @ws_env_key,
+        "ws://cooled.example/ ws://h1.example/ ws://h2.example/ ws://h3.example/"
+      )
+
+      System.delete_env(@fb_env_key)
+
+      cooled_pid = alive_noop_pid()
+
+      state = %NodeProxy{
+        chain: Chains.Anvil,
+        connections: %{"ws://cooled.example/" => cooled_pid},
+        cooldowns: %{"ws://cooled.example/" => System.monotonic_time(:millisecond) + 60_000}
+      }
+
+      new_state = NodeProxy.ensure_connections(state)
+
+      try do
+        # 3 healthy replacements should be opened in addition to the cooled connection
+        for url <- ["ws://h1.example/", "ws://h2.example/", "ws://h3.example/"] do
+          assert Map.has_key?(new_state.connections, url)
+        end
+
+        assert map_size(new_state.connections) == 4
+      after
+        send(cooled_pid, :stop)
+
+        for {url, pid} <- new_state.connections,
+            url != "ws://cooled.example/",
+            Process.alive?(pid) do
+          RemoteChain.WSConn.close(pid)
+        end
+      end
+    end
+
+    test "handle_info(:response) schedules immediate ensure_connections when cooling down a URL with healthy peers available" do
+      System.put_env(@ws_env_key, "ws://limited.example/ ws://healthy.example/")
+      System.delete_env(@fb_env_key)
+      System.put_env(@rpc_env_key, "")
+
+      conn = alive_noop_pid()
+      from = {self(), make_ref()}
+
+      state = %NodeProxy{
+        chain: Chains.Anvil,
+        connections: %{"ws://limited.example/" => conn},
+        requests: %{
+          8 => %{
+            from: from,
+            start_ms: System.os_time(:millisecond),
+            method: "eth_sendRawTransaction",
+            params: ["0xdead"],
+            conn: conn,
+            ws_url: "ws://limited.example/",
+            tried_urls: MapSet.new(["ws://limited.example/"]),
+            request: "{}"
+          }
+        }
+      }
+
+      resp = %{"id" => 8, "error" => %{"code" => -32005, "message" => "rate limit exceeded"}}
+
+      assert {:noreply, new_state} =
+               NodeProxy.handle_info({:response, "ws://limited.example/", resp}, state)
+
+      assert Map.has_key?(new_state.cooldowns, "ws://limited.example/")
+      assert_receive {:"$gen_cast", :ensure_connections}, 500
+      send(conn, :stop)
+    end
+
+    test "http_fallback_opts bounds per-endpoint timeout well under the 25s RPC timeout" do
+      opts = NodeProxy.http_fallback_opts()
+      assert opts[:receive_timeout] == 5_000
+      assert opts[:connect_options][:timeout] == 3_000
+      assert opts[:receive_timeout] * 3 < 25_000
+    end
+
+    test "run_http_fallback continues past non-revert provider errors and returns last JSON-RPC error if all fail" do
+      from = {self(), make_ref()}
+      ref = elem(from, 1)
+
+      rpc_fun = fn
+        "https://err1.example", _, _ ->
+          {:error, %{"code" => -32603, "message" => "internal error"}}
+
+        "https://err2.example", _, _ ->
+          {:error, %{"code" => -32601, "message" => "method not found"}}
+
+        "https://ok.example", _, _ ->
+          {:ok, "0x42"}
+      end
+
+      NodeProxy.run_http_fallback(
+        ["https://err1.example", "https://err2.example", "https://ok.example"],
+        "eth_blockNumber",
+        [],
+        from,
+        {:error, :disconnect},
+        rpc_fun
+      )
+
+      assert_receive {^ref, %{"result" => "0x42"}}, 1_000
+
+      from2 = {self(), make_ref()}
+      ref2 = elem(from2, 1)
+
+      rpc_fun_all_err = fn
+        "https://e1.example", _, _ -> {:error, %{"code" => -32000, "message" => "pruned state"}}
+        "https://e2.example", _, _ -> {:error, :timeout}
+      end
+
+      NodeProxy.run_http_fallback(
+        ["https://e1.example", "https://e2.example"],
+        "eth_call",
+        [],
+        from2,
+        {:error, :disconnect},
+        rpc_fun_all_err
+      )
+
+      assert_receive {^ref2, %{"error" => %{"code" => -32000, "message" => "pruned state"}}},
+                     1_000
+    end
+
+    test "run_http_fallback halts early on execution revert code 3" do
+      from = {self(), make_ref()}
+      ref = elem(from, 1)
+      parent = self()
+
+      rpc_fun = fn url, _, _ ->
+        send(parent, {:called, url})
+        {:error, %{"code" => 3, "message" => "revert"}}
+      end
+
+      NodeProxy.run_http_fallback(
+        ["https://first.example", "https://second.example"],
+        "eth_call",
+        [],
+        from,
+        {:error, :disconnect},
+        rpc_fun
+      )
+
+      assert_receive {:called, "https://first.example"}, 1_000
+      refute_receive {:called, "https://second.example"}, 50
+      assert_receive {^ref, %{"error" => %{"code" => 3, "message" => "revert"}}}, 1_000
+    end
+
+    test "send_request falls back to HTTP for read-only calls when WS send fails and no retry peer exists" do
+      defmodule FallbackRpcPlug do
+        import Plug.Conn
+
+        def init(opts), do: opts
+
+        def call(conn, opts) do
+          {:ok, body, conn} = read_body(conn)
+          send(opts[:test_pid], {:http_rpc, Poison.decode!(body)})
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Poison.encode!(%{"jsonrpc" => "2.0", "id" => 1, "result" => "0xabc"})
+          )
+        end
+      end
+
+      {:ok, _} = Application.ensure_all_started(:plug_cowboy)
+      {:ok, _} = Application.ensure_all_started(:req)
+      plug_ref = make_ref()
+
+      {:ok, _} =
+        Plug.Cowboy.http(FallbackRpcPlug, [test_pid: self()], port: 0, ref: plug_ref)
+
+      try do
+        port = :ranch.get_port(plug_ref)
+        System.put_env(@rpc_env_key, "http://127.0.0.1:#{port}")
+
+        dead_conn = spawn(fn -> :ok end)
+        mon = Process.monitor(dead_conn)
+        assert_receive {:DOWN, ^mon, :process, ^dead_conn, _}, 1_000
+
+        from = {self(), make_ref()}
+        ref = elem(from, 1)
+
+        state = %NodeProxy{
+          chain: Chains.Anvil,
+          connections: %{"ws://dead.example/" => dead_conn},
+          lastblock: 0x100
+        }
+
+        new_state =
+          NodeProxy.send_request(
+            state,
+            dead_conn,
+            99,
+            "eth_getBlockByNumber",
+            ["latest", false],
+            from
+          )
+
+        assert new_state.connections == %{}
+
+        assert_receive {:http_rpc,
+                        %{"method" => "eth_getBlockByNumber", "params" => ["0x100", false]}},
+                       2_000
+
+        assert_receive {^ref, %{"result" => "0xabc"}}, 2_000
+      after
+        Plug.Cowboy.shutdown(plug_ref)
+      end
+    end
+
+    test "pin_latest_block pins latest block refs to verified lastblock height" do
+      assert NodeProxy.pin_latest_block("eth_getBlockByNumber", ["latest", false], 0x2F) ==
+               ["0x2f", false]
+
+      assert NodeProxy.pin_latest_block("eth_call", [%{to: "0x1"}, "latest"], 0x2F) ==
+               [%{to: "0x1"}, "0x2f"]
+
+      assert NodeProxy.pin_latest_block("eth_getBalance", ["0x1", "latest"], 0x2F) ==
+               ["0x1", "0x2f"]
+
+      assert NodeProxy.pin_latest_block("eth_getTransactionCount", ["0x1", "latest"], 0x2F) ==
+               ["0x1", "0x2f"]
+
+      assert NodeProxy.pin_latest_block("eth_getCode", ["0x1", "latest"], 0x2F) ==
+               ["0x1", "0x2f"]
+
+      assert NodeProxy.pin_latest_block("eth_getStorageAt", ["0x1", "0x2", "latest"], 0x2F) ==
+               ["0x1", "0x2", "0x2f"]
+
+      # Leaves explicit blocks and calls without a positive lastblock untouched
+      assert NodeProxy.pin_latest_block("eth_getBlockByNumber", ["0x10", false], 0x2F) ==
+               ["0x10", false]
+
+      assert NodeProxy.pin_latest_block("eth_getBlockByNumber", ["latest", false], 0) ==
+               ["latest", false]
+    end
   end
 end

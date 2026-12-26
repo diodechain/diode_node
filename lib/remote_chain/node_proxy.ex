@@ -15,6 +15,7 @@ defmodule RemoteChain.NodeProxy do
   @rate_limit_cooldown_ms 60_000
   @max_pool_size 3
   @max_http_fallback_endpoints 3
+  @http_fallback_opts [receive_timeout: 5_000, connect_options: [timeout: 3_000]]
   @security_level 1
   @read_only_methods [
     "eth_call",
@@ -153,7 +154,15 @@ defmodule RemoteChain.NodeProxy do
         {:noreply, %{state | req: id}}
 
       {:error, :no_ready_connection} ->
-        maybe_http_fallback(state.chain, method, params, from, {:error, :disconnect})
+        maybe_http_fallback(
+          state.chain,
+          method,
+          params,
+          from,
+          {:error, :disconnect},
+          state.lastblock
+        )
+
         {:noreply, state}
     end
   end
@@ -426,21 +435,27 @@ defmodule RemoteChain.NodeProxy do
         time_ms = System.os_time(:millisecond) - start_ms
 
         if time_ms > 400 do
-          params =
+          logged_params =
             if method == "dio_edgev2" do
               Base16.decode(hd(params)) |> Rlp.decode!()
             else
               params
             end
 
-          Logger.debug("RPC #{method} #{inspect(params)} via #{ws_url} took #{time_ms}ms")
+          Logger.debug("RPC #{method} #{inspect(logged_params)} via #{ws_url} took #{time_ms}ms")
         end
 
         state = %{state | requests: requests}
 
         state =
           if rate_limited_response?(response) and not is_nil(ws_url) do
-            put_cooldown(state, ws_url)
+            state = put_cooldown(state, ws_url)
+
+            if has_available_ws_url?(state) do
+              schedule_ensure_connections(state, 0)
+            else
+              state
+            end
           else
             state
           end
@@ -502,7 +517,7 @@ defmodule RemoteChain.NodeProxy do
 
       :none ->
         log_rpc_call(state.log, request, response)
-        maybe_http_fallback(state.chain, method, params, from, response)
+        maybe_http_fallback(state.chain, method, params, from, response, state.lastblock)
         {:noreply, state}
     end
   end
@@ -626,33 +641,70 @@ defmodule RemoteChain.NodeProxy do
   def read_only_method?(method), do: method in @read_only_methods
 
   @doc false
+  def execution_reverted_error?(error) when is_map(error) do
+    code = error["code"]
+    message = (error["message"] || "") |> to_string() |> String.downcase()
+
+    code == 3 or String.contains?(message, "execution reverted")
+  end
+
+  def execution_reverted_error?(_), do: false
+
+  @doc false
+  def pin_latest_block(method, params, lastblock)
+      when is_integer(lastblock) and lastblock > 0 and is_list(params) do
+    hex = Base16.encode(lastblock, short: true)
+
+    case {method, params} do
+      {"eth_getBlockByNumber", ["latest" | rest]} ->
+        [hex | rest]
+
+      {m, [arg0, "latest" | rest]}
+      when m in ["eth_call", "eth_getBalance", "eth_getTransactionCount", "eth_getCode"] ->
+        [arg0, hex | rest]
+
+      {"eth_getStorageAt", [addr, slot, "latest" | rest]} ->
+        [addr, slot, hex | rest]
+
+      _ ->
+        params
+    end
+  end
+
+  def pin_latest_block(_method, params, _lastblock), do: params
+
+  @doc false
+  def http_fallback_opts(), do: @http_fallback_opts
+
+  defp default_http_rpc(url, method, params) do
+    RemoteChain.HTTP.rpc(url, method, params, @http_fallback_opts)
+  end
+
+  @doc false
   def run_http_fallback(
         endpoints,
         method,
         params,
         from,
         default_reply,
-        rpc_fun \\ &RemoteChain.HTTP.rpc/3
+        rpc_fun \\ &default_http_rpc/3
       ) do
     result =
-      Enum.reduce_while(endpoints, nil, fn url, _acc ->
+      Enum.reduce_while(endpoints, nil, fn url, acc ->
         case rpc_fun.(url, method, params) do
           {:ok, value} ->
             {:halt, %{"jsonrpc" => "2.0", "id" => 1, "result" => value}}
 
           {:error, error} ->
             cond do
-              rate_limited_response?(%{"error" => error}) ->
-                {:cont, {:error, error}}
-
-              transient_rpc_error?(%{"error" => error}) ->
-                {:cont, {:error, error}}
-
-              is_map(error) and Map.has_key?(error, "code") ->
+              execution_reverted_error?(error) ->
                 {:halt, %{"jsonrpc" => "2.0", "id" => 1, "error" => error}}
 
+              is_map(error) and Map.has_key?(error, "code") ->
+                {:cont, %{"jsonrpc" => "2.0", "id" => 1, "error" => error}}
+
               true ->
-                {:cont, {:error, error}}
+                {:cont, acc}
             end
         end
       end)
@@ -664,12 +716,17 @@ defmodule RemoteChain.NodeProxy do
     end
   end
 
-  defp maybe_http_fallback(chain, method, params, from, default_reply) do
+  defp maybe_http_fallback(chain, method, params, from, default_reply, lastblock) do
     endpoints = RemoteChain.rpc_endpoints(chain) || []
 
     if read_only_method?(method) and endpoints != [] do
+      pinned_params = pin_latest_block(method, params, lastblock)
       selected = endpoints |> Enum.shuffle() |> Enum.take(@max_http_fallback_endpoints)
-      Task.start(fn -> run_http_fallback(selected, method, params, from, default_reply) end)
+
+      Task.start(fn ->
+        run_http_fallback(selected, method, pinned_params, from, default_reply)
+      end)
+
       :spawned
     else
       GenServer.reply(from, default_reply)
@@ -684,7 +741,8 @@ defmodule RemoteChain.NodeProxy do
     RotatingFile.write(log, "#{ts} #{request} #{rpc_log_status(response)}\n")
   end
 
-  defp send_request(state, conn, id, method, params, from, tried_urls \\ nil) do
+  @doc false
+  def send_request(state, conn, id, method, params, from, tried_urls \\ nil) do
     request =
       %{
         "jsonrpc" => "2.0",
@@ -694,12 +752,12 @@ defmodule RemoteChain.NodeProxy do
       }
       |> Poison.encode!()
 
+    ws_url = conn_url(state, conn)
+    tried_urls = tried_urls || initial_tried_urls(ws_url)
+    tried_urls = if ws_url, do: MapSet.put(tried_urls, ws_url), else: tried_urls
     ret = RemoteChain.WSConn.send_request(conn, request)
 
     if :ok == ret do
-      ws_url = conn_url(state, conn)
-      tried_urls = tried_urls || initial_tried_urls(ws_url)
-
       requests =
         Map.put(state.requests, id, %{
           from: from,
@@ -718,8 +776,25 @@ defmodule RemoteChain.NodeProxy do
         "Failed to send request to #{inspect(conn)}: #{inspect(request)}: #{inspect(ret)}"
       )
 
-      GenServer.reply(from, {:error, :disconnect})
-      handle_failed_send(state, conn)
+      state = handle_failed_send(state, conn)
+
+      case pick_retry_connection(state, tried_urls, conn) do
+        {:ok, retry_url, retry_conn} ->
+          next_tried = if retry_url, do: MapSet.put(tried_urls, retry_url), else: tried_urls
+          send_request(state, retry_conn, id, method, params, from, next_tried)
+
+        :none ->
+          maybe_http_fallback(
+            state.chain,
+            method,
+            params,
+            from,
+            {:error, :disconnect},
+            state.lastblock
+          )
+
+          state
+      end
     end
   end
 
@@ -1006,6 +1081,10 @@ defmodule RemoteChain.NodeProxy do
     available_urls = MapSet.difference(urls, cooled_down)
     new_urls = MapSet.difference(available_urls, existing) |> Enum.to_list() |> Enum.shuffle()
     target_size = min(@max_pool_size, MapSet.size(available_urls))
+
+    active_healthy =
+      Enum.count(connections, fn {url, _pid} -> not Map.has_key?(cooldowns, url) end)
+
     fallback_candidates = RemoteChain.ws_fallback_endpoints(chain)
 
     # The fallback must come exclusively from the explicit CHAINS_*_WS_FALLBACK
@@ -1020,7 +1099,7 @@ defmodule RemoteChain.NodeProxy do
       end
 
     cond do
-      map_size(connections) < target_size and new_urls != [] ->
+      active_healthy < target_size and new_urls != [] ->
         new_url = pick_url(available_urls, existing, new_urls)
         pid = RemoteChain.WSConn.start(self(), chain, new_url)
         Process.monitor(pid)

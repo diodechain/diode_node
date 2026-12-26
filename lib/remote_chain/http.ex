@@ -19,7 +19,7 @@ defmodule RemoteChain.HTTP do
     end
   end
 
-  def rpc(url, method, params \\ []) do
+  def rpc(url, method, params \\ [], opts \\ []) do
     request = %{
       jsonrpc: "2.0",
       method: method,
@@ -27,7 +27,7 @@ defmodule RemoteChain.HTTP do
       id: 1
     }
 
-    case post(url, request) do
+    case post(url, request, opts) do
       %{"result" => result} -> {:ok, result}
       %{"error" => error} -> {:error, error}
       {:error, error} -> {:error, error}
@@ -35,18 +35,21 @@ defmodule RemoteChain.HTTP do
     end
   end
 
-  # @dialyzer {:nowarn_function, post: 2}
-  defp post(url, request) do
+  # @dialyzer {:nowarn_function, post: 3}
+  defp post(url, request, opts) do
     # `compressed: true` sends accept-encoding and transparently decompresses
     # gzip responses (previously done manually via :zlib.gunzip).
-    case Req.post(url,
-           body: Poison.encode!(request),
-           headers: [{"content-type", "application/json"}],
-           compressed: true,
-           decode_body: false,
-           retry: false,
-           max_redirects: 0
-         ) do
+    req_opts =
+      [
+        body: Poison.encode!(request),
+        headers: [{"content-type", "application/json"}],
+        compressed: true,
+        decode_body: false,
+        retry: false,
+        max_redirects: 0
+      ] ++ Keyword.take(opts, [:receive_timeout, :connect_options])
+
+    case Req.post(url, req_opts) do
       {:ok, %{body: body}} ->
         with {:ok, json} <- Poison.decode(body) do
           json
@@ -60,8 +63,8 @@ defmodule RemoteChain.HTTP do
     end
   end
 
-  def rpc!(url, method, params \\ []) do
-    case rpc(url, method, params) do
+  def rpc!(url, method, params \\ [], opts \\ []) do
+    case rpc(url, method, params, opts) do
       {:ok, result} -> result
       {:error, error} -> raise "RPC error: #{inspect(error)}"
     end
