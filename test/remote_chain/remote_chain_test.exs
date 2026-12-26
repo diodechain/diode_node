@@ -55,6 +55,58 @@ defmodule RemoteChainTest do
     end
   end
 
+  describe "ws_endpoints/1 proper list guarantee" do
+    defmodule Chains.TestEmptyWs do
+      def ws_endpoints, do: []
+      def rpc_endpoints, do: []
+    end
+
+    defmodule Chains.TestNilWs do
+      def ws_endpoints, do: nil
+      def rpc_endpoints, do: nil
+    end
+
+    setup do
+      keys = [
+        "REMOTECHAINTEST_CHAINS_TESTEMPTYWS_WS",
+        "REMOTECHAINTEST_CHAINS_TESTNILWS_WS",
+        "REMOTECHAINTEST_CHAINS_TESTNILWS_RPC"
+      ]
+
+      prevs = Map.new(keys, fn k -> {k, System.get_env(k)} end)
+
+      on_exit(fn ->
+        Enum.each(prevs, fn
+          {k, nil} -> System.delete_env(k)
+          {k, v} -> System.put_env(k, v)
+        end)
+      end)
+
+      :ok
+    end
+
+    test "plus prefix returns proper list when underlying ws_endpoints returns [] or nil" do
+      System.put_env("REMOTECHAINTEST_CHAINS_TESTEMPTYWS_WS", "+wss://example.com/ws")
+      System.put_env("REMOTECHAINTEST_CHAINS_TESTNILWS_WS", "+wss://example.com/ws")
+
+      empty_result = RemoteChain.ws_endpoints(Chains.TestEmptyWs)
+      nil_result = RemoteChain.ws_endpoints(Chains.TestNilWs)
+
+      assert empty_result == ["wss://example.com/ws"]
+      assert nil_result == ["wss://example.com/ws"]
+      assert MapSet.new(empty_result) == MapSet.new(["wss://example.com/ws"])
+      assert MapSet.new(nil_result) == MapSet.new(["wss://example.com/ws"])
+    end
+
+    test "unset env returns [] when underlying ws_endpoints or rpc_endpoints returns nil" do
+      System.delete_env("REMOTECHAINTEST_CHAINS_TESTNILWS_WS")
+      System.delete_env("REMOTECHAINTEST_CHAINS_TESTNILWS_RPC")
+
+      assert RemoteChain.ws_endpoints(Chains.TestNilWs) == []
+      assert RemoteChain.rpc_endpoints(Chains.TestNilWs) == []
+    end
+  end
+
   describe "rpc_endpoints/1 env override" do
     @env_key "CHAINS_DIODE_RPC"
 

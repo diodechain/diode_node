@@ -43,7 +43,7 @@ defmodule RemoteChain.ChainList do
       Logger.error("No endpoints found for chain #{chain}")
     end
 
-    endpoints
+    endpoints || []
   end
 
   def endpoints(chain, additional_endpoints \\ []) do
@@ -90,12 +90,26 @@ defmodule RemoteChain.ChainList do
   end
 
   defp refresh_endpoint_cache(endpoints, chain) do
+    key = endpoint_cache_key(chain)
+
     filtered =
       endpoints
       |> best_effort_urls()
       |> probe_pass(chain)
 
-    Globals.put(endpoint_cache_key(chain), filtered)
+    cond do
+      filtered != [] ->
+        Globals.put(key, filtered)
+
+      Globals.get(key) in [nil, []] ->
+        Globals.put(key, [])
+
+      true ->
+        Logger.warning(
+          "Endpoint probe for chain #{chain} returned no healthy endpoints; keeping cached list"
+        )
+    end
+
     :ok
   end
 
@@ -133,8 +147,15 @@ defmodule RemoteChain.ChainList do
   # Applied both before the probe (so we don't waste a slot probing them) and
   # after (so a URL that happens to pass the probe is still kept out of the
   # pool).
-  defp rejected_provider?(url),
-    do: String.contains?(url, "pocket.network") or String.contains?(url, "curie.radiumblock.co")
+  defp rejected_provider?(url) do
+    String.contains?(url, [
+      "pocket.network",
+      "curie.radiumblock.co",
+      "${",
+      "base.callstaticrpc.com",
+      "0xrpc.io/base"
+    ])
+  end
 
   defp expired?(tested_at) do
     System.monotonic_time(:millisecond) - tested_at > @test_cache_ttl_ms
@@ -181,38 +202,39 @@ defmodule RemoteChain.ChainList do
 
   def do_test?("ws" <> _ = ws_endpoint, chain) do
     pid = RemoteChain.WSConn.start(self(), chain, ws_endpoint)
+    ref = Process.monitor(pid)
 
-    ret =
-      if :ok ==
-           RemoteChain.WSConn.send_request(
-             pid,
-             %{
-               "jsonrpc" => "2.0",
-               "id" => 99,
-               "method" => "eth_chainId",
-               "params" => []
-             }
-             |> Poison.encode!(),
-             10_000
-           ) do
+    try do
+      with true <- await_ws_ready?(pid, ref, 3_000),
+           :ok <-
+             RemoteChain.WSConn.send_request(
+               pid,
+               %{
+                 "jsonrpc" => "2.0",
+                 "id" => 99,
+                 "method" => "eth_chainId",
+                 "params" => []
+               }
+               |> Poison.encode!(),
+               3_000
+             ) do
         receive do
           {:response, _ws_url, %{"id" => 99, "result" => chain_id}} ->
-            chain_id_matches?(chain, chain_id) and current_block?(pid, chain)
+            chain_id_matches?(chain, chain_id) and current_block?(pid, ref, chain)
 
-          {:DOWN, _ref, :process, ^pid, _reason} ->
+          {:DOWN, ^ref, :process, ^pid, _reason} ->
             false
         after
           3_000 ->
             false
         end
       else
-        false
+        _ -> false
       end
-
-    RemoteChain.WSConn.close(pid)
-    ret
-  after
-    false
+    after
+      Process.demonitor(ref, [:flush])
+      RemoteChain.WSConn.close(pid)
+    end
   end
 
   def do_test?(url, chain) do
@@ -222,6 +244,29 @@ defmodule RemoteChain.ChainList do
       block_current?(chain, block)
     else
       _ -> false
+    end
+  end
+
+  defp await_ws_ready?(pid, ref, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_ws_ready?(pid, ref, deadline)
+  end
+
+  defp do_await_ws_ready?(pid, ref, deadline) do
+    if RemoteChain.WSConn.ready?(pid) do
+      true
+    else
+      remaining = deadline - System.monotonic_time(:millisecond)
+
+      if remaining <= 0 do
+        false
+      else
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _reason} -> false
+        after
+          min(remaining, 25) -> do_await_ws_ready?(pid, ref, deadline)
+        end
+      end
     end
   end
 
@@ -245,7 +290,7 @@ defmodule RemoteChain.ChainList do
 
   def chain_id_matches?(_chain, _chain_id), do: false
 
-  defp current_block?(pid, chain) do
+  defp current_block?(pid, ref, chain) do
     if :ok ==
          RemoteChain.WSConn.send_request(
            pid,
@@ -256,11 +301,14 @@ defmodule RemoteChain.ChainList do
              "params" => ["latest", false]
            }
            |> Poison.encode!(),
-           10_000
+           3_000
          ) do
       receive do
         {:response, _ws_url, %{"id" => 100, "result" => block}} when is_map(block) ->
           block_current?(chain, block)
+
+        {:DOWN, ^ref, :process, ^pid, _reason} ->
+          false
       after
         3_000 ->
           false
