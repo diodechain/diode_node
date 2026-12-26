@@ -37,30 +37,122 @@ defmodule Chains do
   defp first_block_at_or_after_timestamp_loop(blocktime_fun, target, lo, hi) when lo < hi do
     mid = div(lo + hi, 2)
 
-    if blocktime_fun.(mid) < target do
-      first_block_at_or_after_timestamp_loop(blocktime_fun, target, mid + 1, hi)
-    else
-      first_block_at_or_after_timestamp_loop(blocktime_fun, target, lo, mid)
+    case safe_blocktime(blocktime_fun, mid) do
+      {:ok, ts} when ts < target ->
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, mid + 1, hi)
+
+      {:ok, _ts} ->
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, lo, mid)
+
+      {:pruned, {:earliest, min_block}} ->
+        next_lo = min(max(mid + 1, min_block), hi)
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, next_lo, hi)
+
+      {:pruned, :unknown} ->
+        first_block_at_or_after_timestamp_loop(blocktime_fun, target, mid + 1, hi)
     end
   end
 
   defp first_block_at_or_after_timestamp_loop(_blocktime_fun, _target, lo, _hi), do: lo
+
+  @doc false
+  def epoch_block_with_hint(blocktime_fun, target, peak, peak_ts, expected_interval)
+      when is_function(blocktime_fun, 1) and is_integer(target) and is_integer(peak) and
+             is_integer(peak_ts) and is_number(expected_interval) and expected_interval > 0 do
+    if target > peak_ts do
+      peak
+    else
+      est =
+        timestamp_block(peak, peak_ts, target, expected_interval)
+        |> max(1)
+        |> min(peak)
+
+      {lo, hi} = bracket_timestamp(blocktime_fun, target, est, peak)
+      first_block_at_or_after_timestamp(blocktime_fun, target, lo, hi)
+    end
+  end
+
+  defp bracket_timestamp(blocktime_fun, target, est, peak) do
+    case safe_blocktime(blocktime_fun, est) do
+      {:ok, ts} when ts < target ->
+        expand_hi(blocktime_fun, target, est, min(peak, est + 1024), peak, 2048)
+
+      {:ok, _ts} ->
+        expand_lo(blocktime_fun, target, max(1, est - 1024), est, 2048)
+
+      {:pruned, {:earliest, min_block}} ->
+        lo = min_block |> max(1) |> min(peak)
+        {lo, peak}
+
+      {:pruned, :unknown} ->
+        {min(est + 1, peak), peak}
+    end
+  end
+
+  defp expand_hi(_blocktime_fun, _target, lo, hi, peak, _step) when hi >= peak, do: {lo, peak}
+
+  defp expand_hi(blocktime_fun, target, lo, hi, peak, step) do
+    case safe_blocktime(blocktime_fun, hi) do
+      {:ok, ts} when ts < target ->
+        expand_hi(blocktime_fun, target, hi, min(peak, hi + step), peak, step * 2)
+
+      {:ok, _ts} ->
+        {lo, hi}
+
+      {:pruned, {:earliest, min_block}} ->
+        {min(max(lo, min_block), peak), peak}
+
+      {:pruned, :unknown} ->
+        {lo, peak}
+    end
+  end
+
+  defp expand_lo(_blocktime_fun, _target, lo, hi, _step) when lo <= 1, do: {1, hi}
+
+  defp expand_lo(blocktime_fun, target, lo, hi, step) do
+    case safe_blocktime(blocktime_fun, lo) do
+      {:ok, ts} when ts >= target ->
+        expand_lo(blocktime_fun, target, max(1, lo - step), lo, step * 2)
+
+      {:ok, _ts} ->
+        {lo, hi}
+
+      {:pruned, {:earliest, min_block}} ->
+        {max(1, min(min_block, hi)), hi}
+
+      {:pruned, :unknown} ->
+        {lo, hi}
+    end
+  end
+
+  defp safe_blocktime(blocktime_fun, block) do
+    {:ok, blocktime_fun.(block)}
+  rescue
+    e ->
+      msg = Exception.message(e)
+
+      if String.contains?(msg, "pruned history") or String.contains?(msg, "earliest available") do
+        case Regex.run(~r/earliest available (\d+)/, msg) do
+          [_, digits] -> {:pruned, {:earliest, String.to_integer(digits)}}
+          _ -> {:pruned, :unknown}
+        end
+      else
+        reraise e, __STACKTRACE__
+      end
+  end
 
   defp epoch_block_uncached(chain, epoch) do
     target = epoch * chain.epoch_duration()
     peak = RemoteChain.peaknumber(chain)
     peak_ts = RemoteChain.blocktime(chain, peak)
 
-    if target > peak_ts do
-      peak
-    else
-      first_block_at_or_after_timestamp(
-        fn n -> RemoteChain.blocktime(chain, n) end,
-        target,
-        1,
-        peak
-      )
-    end
+    epoch_block_with_hint(
+      fn n -> RemoteChain.blocktime(chain, n) end,
+      target,
+      peak,
+      peak_ts,
+      chain.expected_block_intervall()
+    )
   end
 
   defp ensure_epoch_block_cache() do
