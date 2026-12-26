@@ -31,6 +31,14 @@ defmodule Network.RpcWs do
     {:reply, :pong, state}
   end
 
+  def websocket_handle({:pong, _message}, state) do
+    {:ok, state}
+  end
+
+  def websocket_handle(:pong, state) do
+    {:ok, state}
+  end
+
   def websocket_handle({:binary, message}, state) do
     websocket_handle({:text, message}, state)
   end

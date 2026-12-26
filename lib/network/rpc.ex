@@ -309,17 +309,24 @@ defmodule Network.Rpc do
             [_chain_id] -> peak_epoch
           end
 
+        frozen? = RemoteChain.frozen?(chain_id)
+
         block =
-          if epoch == peak_epoch do
-            peak
-          else
-            RemoteChain.chainimpl(chain_id).epoch_block(epoch)
+          cond do
+            frozen? -> nil
+            epoch == peak_epoch -> peak
+            true -> RemoteChain.chainimpl(chain_id).epoch_block(epoch)
           end
 
         fleets =
           TicketStore.tickets(chain_id, epoch)
           |> Enum.group_by(&Ticket.fleet_contract(&1))
           |> Enum.map(fn {fleet, tickets} ->
+            state =
+              if frozen?,
+                do: nil,
+                else: Contract.Registry.fleet(chain_id, fleet, encode16(block))
+
             {fleet,
              %{
                fleet: fleet,
@@ -327,7 +334,7 @@ defmodule Network.Rpc do
                total_bytes: Enum.map(tickets, &Ticket.total_bytes/1) |> Enum.sum(),
                total_connections: Enum.map(tickets, &Ticket.total_connections/1) |> Enum.sum(),
                total_score: Enum.map(tickets, &Ticket.score/1) |> Enum.sum(),
-               state: Contract.Registry.fleet(chain_id, fleet, encode16(block))
+               state: state
              }}
           end)
           |> Map.new()
@@ -335,8 +342,7 @@ defmodule Network.Rpc do
         result(%{
           chain_id: chain_id,
           epoch: epoch,
-          epoch_time:
-            RemoteChain.blocktime(chain_id, RemoteChain.chainimpl(chain_id).epoch_block(epoch)),
+          epoch_time: dio_epoch_time(chain_id, epoch, frozen?),
           fleets: fleets
         })
 
@@ -360,6 +366,8 @@ defmodule Network.Rpc do
             [_chain_id] -> peak_epoch
           end
 
+        frozen? = RemoteChain.frozen?(chain_id)
+
         tickets =
           TicketStore.tickets(chain_id, epoch)
           |> Enum.map(&Object.Wire.encode!/1)
@@ -368,8 +376,7 @@ defmodule Network.Rpc do
         result(%{
           chain_id: chain_id,
           epoch: epoch,
-          epoch_time:
-            RemoteChain.blocktime(chain_id, RemoteChain.chainimpl(chain_id).epoch_block(epoch)),
+          epoch_time: dio_epoch_time(chain_id, epoch, frozen?),
           tickets: tickets
         })
 
@@ -814,6 +821,14 @@ defmodule Network.Rpc do
       %{"result" => result} -> result(result)
       %{"error" => error} -> result(nil, 400, error)
     end
+  end
+
+  defp dio_epoch_time(chain_id, epoch, true) do
+    epoch * RemoteChain.chainimpl(chain_id).epoch_duration()
+  end
+
+  defp dio_epoch_time(chain_id, epoch, false) do
+    RemoteChain.blocktime(chain_id, RemoteChain.chainimpl(chain_id).epoch_block(epoch))
   end
 
   defp encode16(nil), do: nil

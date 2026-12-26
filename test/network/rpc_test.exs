@@ -10,7 +10,9 @@ defmodule Network.RpcTest do
   """
   use ExUnit.Case, async: false
 
-  alias DiodeClient.Base16
+  alias DiodeClient.{Base16, Object, Wallet}
+  alias DiodeClient.Object.TicketV2, as: Ticket
+  import Ticket, only: [ticketv2: 1]
 
   # Stand-in for a peer Diode node's JSON-RPC endpoint (port 8545 in
   # production) that `execute_proxy_request/5` forwards to.
@@ -156,6 +158,156 @@ defmodule Network.RpcTest do
       assert status == 400
       assert envelope["result"] == nil
     end)
+  end
+
+  describe "frozen chain (Moonbeam 0x504)" do
+    @moonbeam_chain_id 1284
+    @moonbeam_hex "0x504"
+
+    setup do
+      table_created? =
+        case :ets.whereis(TicketStore) do
+          :undefined ->
+            Model.Ets.init(TicketStore)
+            true
+
+          _ ->
+            false
+        end
+
+      on_exit(fn ->
+        if table_created? and :ets.whereis(TicketStore) != :undefined do
+          :ets.delete(TicketStore)
+        end
+      end)
+
+      :ok
+    end
+
+    test "dio_traffic returns 200 with state: nil and wall-clock epoch_time without Moonbeam NodeProxy" do
+      assert :global.whereis_name({RemoteChain.NodeProxy, Chains.Moonbeam}) == :undefined
+
+      epoch = Chains.Moonbeam.final_epoch()
+      {ticket, fleet} = moonbeam_ticket(epoch)
+      key = {@moonbeam_chain_id, Ticket.device_address(ticket), fleet, epoch}
+
+      Model.Ets.put(TicketStore, {:meta, epoch, @moonbeam_chain_id}, true)
+      Model.Ets.put(TicketStore, key, ticket)
+
+      on_exit(fn ->
+        if :ets.whereis(TicketStore) != :undefined do
+          Model.Ets.remove(TicketStore, key)
+          Model.Ets.remove(TicketStore, {:meta, epoch, @moonbeam_chain_id})
+        end
+      end)
+
+      {status, envelope} =
+        Network.Rpc.handle_jsonrpc(%{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "dio_traffic",
+          "params" => [@moonbeam_hex]
+        })
+
+      assert status == 200
+      result = envelope["result"]
+      assert result[:chain_id] == Base16.encode(@moonbeam_chain_id, short: true)
+      assert result[:epoch] == Base16.encode(epoch, short: true)
+
+      assert result[:epoch_time] ==
+               Base16.encode(epoch * Chains.Moonbeam.epoch_duration(), short: true)
+
+      fleet_key = Base16.encode(fleet, false)
+
+      assert %{state: nil, total_tickets: "0x1", total_bytes: "0x1000"} =
+               result[:fleets][fleet_key]
+    end
+
+    test "dio_traffic with explicit epoch skips epoch_block RPC for frozen chain" do
+      epoch = Chains.Moonbeam.final_epoch() - 1
+      Model.Ets.put(TicketStore, {:meta, epoch, @moonbeam_chain_id}, true)
+
+      on_exit(fn ->
+        if :ets.whereis(TicketStore) != :undefined do
+          Model.Ets.remove(TicketStore, {:meta, epoch, @moonbeam_chain_id})
+        end
+      end)
+
+      {status, envelope} =
+        Network.Rpc.handle_jsonrpc(%{
+          "jsonrpc" => "2.0",
+          "id" => 2,
+          "method" => "dio_traffic",
+          "params" => [@moonbeam_hex, Base16.encode(epoch, short: true)]
+        })
+
+      assert status == 200
+      result = envelope["result"]
+      assert result[:chain_id] == Base16.encode(@moonbeam_chain_id, short: true)
+      assert result[:epoch] == Base16.encode(epoch, short: true)
+
+      assert result[:epoch_time] ==
+               Base16.encode(epoch * Chains.Moonbeam.epoch_duration(), short: true)
+
+      assert result[:fleets] == %{}
+    end
+
+    test "dio_tickets returns 200 with epoch_time without Moonbeam NodeProxy" do
+      assert :global.whereis_name({RemoteChain.NodeProxy, Chains.Moonbeam}) == :undefined
+
+      epoch = Chains.Moonbeam.final_epoch()
+      {ticket, fleet} = moonbeam_ticket(epoch)
+      key = {@moonbeam_chain_id, Ticket.device_address(ticket), fleet, epoch}
+
+      Model.Ets.put(TicketStore, {:meta, epoch, @moonbeam_chain_id}, true)
+      Model.Ets.put(TicketStore, key, ticket)
+
+      on_exit(fn ->
+        if :ets.whereis(TicketStore) != :undefined do
+          Model.Ets.remove(TicketStore, key)
+          Model.Ets.remove(TicketStore, {:meta, epoch, @moonbeam_chain_id})
+        end
+      end)
+
+      {status, envelope} =
+        Network.Rpc.handle_jsonrpc(%{
+          "jsonrpc" => "2.0",
+          "id" => 3,
+          "method" => "dio_tickets",
+          "params" => [@moonbeam_hex]
+        })
+
+      assert status == 200
+      result = envelope["result"]
+      assert result[:chain_id] == Base16.encode(@moonbeam_chain_id, short: true)
+      assert result[:epoch] == Base16.encode(epoch, short: true)
+
+      assert result[:epoch_time] ==
+               Base16.encode(epoch * Chains.Moonbeam.epoch_duration(), short: true)
+
+      assert Base16.encode(Object.Wire.encode!(ticket)) in result[:tickets]
+    end
+
+    defp moonbeam_ticket(epoch) do
+      device_wallet = Wallet.new()
+      server_wallet = Wallet.new()
+      fleet = Base16.decode("0x1111111111111111111111111111111111111111")
+
+      ticket =
+        ticketv2(
+          chain_id: @moonbeam_chain_id,
+          server_id: Wallet.address!(server_wallet),
+          total_connections: 1,
+          total_bytes: 4096,
+          local_address: "moonbeam_rpc_test",
+          epoch: epoch,
+          fleet_contract: fleet
+        )
+        |> Ticket.device_sign(Wallet.privkey!(device_wallet))
+        |> Ticket.with_device_address(Wallet.address!(device_wallet))
+
+      {ticket, fleet}
+    end
   end
 
   # Forward a proxy request for this node itself so

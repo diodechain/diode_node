@@ -252,4 +252,56 @@ defmodule RemoteChain.RPCCacheTest do
       assert RemoteChain.Cache.get(state.cache, key) == nil
     end
   end
+
+  describe "resolve_block/2" do
+    setup do
+      chain = Chains.DiodeDev
+
+      case RemoteChain.RPCCache.whereis(chain) do
+        nil ->
+          cache = Lru.new(10)
+
+          {:ok, pid} =
+            GenServer.start_link(RemoteChain.RPCCache, {chain, cache},
+              name: {:global, {RemoteChain.RPCCache, chain}}
+            )
+
+          send(pid, {{RemoteChain.NodeProxy, chain}, :block_number, 123, nil})
+          _ = :sys.get_state(pid)
+
+          on_exit(fn ->
+            if Process.alive?(pid), do: GenServer.stop(pid)
+          end)
+
+          {:ok, chain: chain, block_number: 123}
+
+        _pid ->
+          {:ok, chain: chain, block_number: RemoteChain.RPCCache.block_number(chain)}
+      end
+    end
+
+    test "resolves latest, pending, safe, and finalized tags to current block_number", %{
+      chain: chain,
+      block_number: block_number
+    } do
+      for tag <- ["latest", "pending", "safe", "finalized"] do
+        assert RemoteChain.RPCCache.resolve_block(chain, tag) == block_number
+      end
+    end
+
+    test "resolves earliest to 0", %{chain: chain} do
+      assert RemoteChain.RPCCache.resolve_block(chain, "earliest") == 0
+    end
+
+    test "resolves integer and hex block numbers", %{chain: chain} do
+      assert RemoteChain.RPCCache.resolve_block(chain, 42) == 42
+      assert RemoteChain.RPCCache.resolve_block(chain, "0x64") == 100
+    end
+
+    test "throws :bad_request for invalid block tags", %{chain: chain} do
+      for invalid <- ["invalid", nil, %{"blockHash" => "0x123"}, :unknown] do
+        assert catch_throw(RemoteChain.RPCCache.resolve_block(chain, invalid)) == :bad_request
+      end
+    end
+  end
 end
