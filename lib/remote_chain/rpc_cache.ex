@@ -386,7 +386,7 @@ defmodule RemoteChain.RPCCache do
 
   defp rpc_direct(cache, chain, method, params) do
     Cache.get(cache, cache_key(chain, method, params)) ||
-      Globals.locked({:rpc_direct, chain, method, params}, fn ->
+      LocalLock.run({:rpc_direct, chain, method, params}, fn ->
         Cache.get(cache, cache_key(chain, method, params)) ||
           node_proxy_rpc(cache, chain, method, params)
       end)

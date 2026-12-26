@@ -80,4 +80,75 @@ defmodule BinaryLRUTest do
     assert BinaryLRU.size(lru) == 3
     assert BinaryLRU.get(lru, "a") == "avalue2"
   end
+
+  test "huge keys keep GenServer process memory bounded" do
+    lru = BinaryLRU.new(:test_huge_keys, 1_000_000)
+    pid = Process.whereis(:test_huge_keys)
+
+    for i <- 1..200 do
+      big_key = {i, String.duplicate("x", 10_000)}
+      BinaryLRU.put(lru, big_key, "ok")
+    end
+
+    # Flush casts and force GC before measuring GenServer memory
+    assert BinaryLRU.size(lru) == 200
+    :erlang.garbage_collect(pid)
+    {:memory, memory_bytes} = Process.info(pid, :memory)
+
+    # Raw keys alone would total > 2 MB; SHA-256 hashed keys stay well below 250 KB
+    assert memory_bytes < 250_000
+    assert BinaryLRU.get(lru, {1, String.duplicate("x", 10_000)}) == "ok"
+  end
+
+  test "delete then reinsert then evict maintains exact size accounting" do
+    a_size = byte_size(:zlib.zip(<<0, "avalue"::binary>>))
+    b_size = byte_size(:zlib.zip(<<0, "bvalue"::binary>>))
+    a2_size = byte_size(:zlib.zip(<<0, "avalue2"::binary>>))
+    c_size = byte_size(:zlib.zip(<<0, "cvalue"::binary>>))
+
+    lru = BinaryLRU.new(:test_delete_reinsert_evict, b_size + a2_size)
+
+    BinaryLRU.insert(lru, "a", "avalue")
+    BinaryLRU.insert(lru, "b", "bvalue")
+    assert BinaryLRU.memory_size(lru) == a_size + b_size
+
+    BinaryLRU.delete(lru, "a")
+    assert BinaryLRU.memory_size(lru) == b_size
+    assert BinaryLRU.size(lru) == 1
+
+    BinaryLRU.insert(lru, "a", "avalue2")
+    assert BinaryLRU.memory_size(lru) == b_size + a2_size
+    assert BinaryLRU.size(lru) == 2
+
+    # Inserting "c" pushes over limit; stale queue entry for deleted "a" must be
+    # skipped without evicting the newer "a" or double-subtracting its size.
+    BinaryLRU.insert(lru, "c", "cvalue")
+    # Call size/memory_size first to ensure the async :put cast and eviction ran
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == a2_size + c_size
+    assert BinaryLRU.get(lru, "b") == nil
+    assert BinaryLRU.get(lru, "a") == "avalue2"
+    assert BinaryLRU.get(lru, "c") == "cvalue"
+  end
+
+  test "concurrent fetch executes loader once for the same key" do
+    lru = BinaryLRU.new(:test_single_flight, 10_000)
+    counter = :atomics.new(1, [])
+
+    tasks =
+      for _ <- 1..10 do
+        Task.async(fn ->
+          BinaryLRU.fetch(lru, "shared_key", fn ->
+            :atomics.add(counter, 1, 1)
+            Process.sleep(50)
+            "computed"
+          end)
+        end)
+      end
+
+    results = Task.await_many(tasks, 5_000)
+
+    assert Enum.all?(results, &(&1 == "computed"))
+    assert :atomics.get(counter, 1) == 1
+  end
 end
