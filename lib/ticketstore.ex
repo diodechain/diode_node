@@ -14,22 +14,29 @@ defmodule TicketStore do
   @ticket_value_cache :ticket_value_cache
   @empty_estimate_ctx %{fleet_values: %{}, fleet_scores: %{}}
 
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, [], name: __MODULE__)
+  def start_link(args) when is_list(args) do
+    name = Keyword.get(args, :name, __MODULE__)
+    GenServer.start_link(__MODULE__, args, name: name, hibernate_after: 5_000)
   end
 
-  def init([]) do
-    Ets.init(__MODULE__)
-    Ets.init(:device_usage_tracker)
-    ETSLru.new(@ticket_value_cache, 1024)
+  def init(args) when is_list(args) do
+    ets_table = Keyword.get(args, :ets_table, __MODULE__)
+    usage_table = Keyword.get(args, :usage_table, :device_usage_tracker)
+    value_cache_table = Keyword.get(args, :value_cache_table, @ticket_value_cache)
 
-    for tck <- TicketSql.tickets() do
-      if Ticket.too_many_bytes?(tck) do
-        TicketSql.delete(tck)
-      end
-    end
+    Ets.init(ets_table)
+    Ets.init(usage_table)
+    ETSLru.new(value_cache_table, 1024)
 
-    {:ok, nil}
+    Enum.each(TicketSql.epochs(), fn epoch ->
+      Enum.each(TicketSql.tickets(epoch), fn tck ->
+        if Ticket.too_many_bytes?(tck) do
+          TicketSql.delete(tck)
+        end
+      end)
+    end)
+
+    {:ok, nil, :hibernate}
   end
 
   def increase_device_usage(device, value) do

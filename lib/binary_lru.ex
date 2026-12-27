@@ -45,18 +45,20 @@ defmodule BinaryLRU do
   end
 
   def delete(%Handle{pid: pid}, key) do
-    GenServer.cast(pid, {:delete, key})
+    GenServer.cast(pid, {:delete, hash_key(key)})
   end
 
   def fetch(%Handle{} = lru, key, fun) do
-    :global.trans({{__MODULE__, key}, self()}, fn ->
+    LocalLock.run({__MODULE__, lru.ets_table, key}, fn ->
       get(lru, key) || put(lru, key, fun.())
     end)
   end
 
   def get(%Handle{ets_table: ets_table}, key) do
-    case :ets.lookup(ets_table, key) do
-      [{^key, data}] ->
+    hashed_key = hash_key(key)
+
+    case :ets.lookup(ets_table, hashed_key) do
+      [{^hashed_key, _seq, data, _accounted?}] ->
         case :zlib.unzip(data) do
           <<0, data::binary>> -> data
           <<1, data::binary>> -> :erlang.binary_to_term(data)
@@ -120,29 +122,36 @@ defmodule BinaryLRU do
 
   @impl GenServer
   def handle_cast(
-        {:put, key, size},
-        state = %BinaryLRU{current_size: current_size, key_queue: key_queue}
+        {:put, hashed_key, seq, size},
+        state = %BinaryLRU{current_size: current_size, key_queue: key_queue, ets_table: ets_table}
       ) do
-    current_size = current_size + size
-    key_queue = :queue.in({key, size}, key_queue)
+    case :ets.lookup(ets_table, hashed_key) do
+      [{^hashed_key, ^seq, _data, false}] ->
+        :ets.update_element(ets_table, hashed_key, {4, true})
+        current_size = current_size + size
+        key_queue = :queue.in({hashed_key, seq, size}, key_queue)
 
-    state =
-      %BinaryLRU{state | current_size: current_size, key_queue: key_queue}
-      |> reduce()
+        state =
+          %BinaryLRU{state | current_size: current_size, key_queue: key_queue}
+          |> reduce()
 
-    {:noreply, state}
+        {:noreply, state}
+
+      _other ->
+        {:noreply, state}
+    end
   end
 
   def handle_cast(
-        {:delete, key},
-        state = %BinaryLRU{current_size: current_size, key_queue: key_queue}
+        {:delete, hashed_key},
+        state = %BinaryLRU{current_size: current_size, ets_table: ets_table}
       ) do
-    with [{^key, data}] <- :ets.lookup(state.ets_table, key) do
-      :ets.delete(state.ets_table, key)
-      current_size = current_size - byte_size(data)
-      key_queue = :queue.delete({key, byte_size(data)}, key_queue)
-      {:noreply, %BinaryLRU{state | current_size: current_size, key_queue: key_queue}}
-    else
+    case :ets.lookup(ets_table, hashed_key) do
+      [{^hashed_key, _seq, data, accounted?}] ->
+        :ets.delete(ets_table, hashed_key)
+        new_size = if accounted?, do: current_size - byte_size(data), else: current_size
+        {:noreply, %BinaryLRU{state | current_size: new_size}}
+
       _other ->
         {:noreply, state}
     end
@@ -157,20 +166,37 @@ defmodule BinaryLRU do
          }
        )
        when current_size > max_size do
-    {{:value, {key, size}}, queue} = :queue.out(key_queue)
-    :ets.delete(ets_table, key)
+    case :queue.out(key_queue) do
+      {:empty, _} ->
+        %BinaryLRU{state | current_size: 0}
 
-    %BinaryLRU{state | current_size: current_size - size, key_queue: queue}
-    |> reduce()
+      {{:value, {hashed_key, seq, size}}, queue} ->
+        current_size =
+          case :ets.lookup(ets_table, hashed_key) do
+            [{^hashed_key, ^seq, _data, true}] ->
+              :ets.delete(ets_table, hashed_key)
+              current_size - size
+
+            _other ->
+              current_size
+          end
+
+        %BinaryLRU{state | current_size: current_size, key_queue: queue}
+        |> reduce()
+    end
   end
 
   defp reduce(state), do: state
 
+  defp hash_key(key), do: :crypto.hash(:sha256, :erlang.term_to_binary(key))
+
   defp do_put(%Handle{pid: pid, ets_table: ets_table}, key, value) do
+    hashed_key = hash_key(key)
+    seq = :erlang.unique_integer([:monotonic])
     data = :zlib.zip(value)
 
-    if :ets.insert_new(ets_table, {key, data}) do
-      GenServer.cast(pid, {:put, key, byte_size(data)})
+    if :ets.insert_new(ets_table, {hashed_key, seq, data, false}) do
+      GenServer.cast(pid, {:put, hashed_key, seq, byte_size(data)})
     end
   end
 end
