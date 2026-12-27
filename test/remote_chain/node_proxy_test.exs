@@ -1609,5 +1609,104 @@ defmodule RemoteChain.NodeProxyTest do
                "error" => %{"code" => 3, "message" => "execution reverted"}
              })
     end
+
+    test "handle_info(:DOWN) fails over orphaned read-only request to HTTP fallback" do
+      defmodule WsDownFallbackRpcPlug do
+        import Plug.Conn
+
+        def init(opts), do: opts
+
+        def call(conn, opts) do
+          {:ok, body, conn} = read_body(conn)
+          send(opts[:test_pid], {:ws_down_http_rpc, Poison.decode!(body)})
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Poison.encode!(%{"jsonrpc" => "2.0", "id" => 1, "result" => "0xdeadbeef"})
+          )
+        end
+      end
+
+      {:ok, _} = Application.ensure_all_started(:plug_cowboy)
+      {:ok, _} = Application.ensure_all_started(:req)
+      plug_ref = make_ref()
+
+      {:ok, _} =
+        Plug.Cowboy.http(WsDownFallbackRpcPlug, [test_pid: self()], port: 0, ref: plug_ref)
+
+      try do
+        port = :ranch.get_port(plug_ref)
+        System.put_env(@rpc_env_key, "http://127.0.0.1:#{port}")
+
+        dead_conn = spawn(fn -> :ok end)
+        mon = Process.monitor(dead_conn)
+        assert_receive {:DOWN, ^mon, :process, ^dead_conn, _}, 1_000
+
+        from = {self(), make_ref()}
+        ref = elem(from, 1)
+
+        state = %NodeProxy{
+          chain: Chains.Anvil,
+          connections: %{"ws://dead.example/" => dead_conn},
+          lastblock: 0x100,
+          requests: %{
+            77 => %{
+              from: from,
+              method: "eth_call",
+              params: [%{to: "0x1", data: "0x"}, "0x100"],
+              start_ms: System.os_time(:millisecond),
+              conn: dead_conn,
+              ws_url: "ws://dead.example/",
+              tried_urls: MapSet.new(["ws://dead.example/"])
+            }
+          }
+        }
+
+        assert {:noreply, new_state} =
+                 NodeProxy.handle_info({:DOWN, make_ref(), :process, dead_conn, :closed}, state)
+
+        assert new_state.connections == %{}
+        assert new_state.requests == %{}
+        assert_receive {:ws_down_http_rpc, %{"method" => "eth_call"}}, 2_000
+        assert_receive {^ref, %{"result" => "0xdeadbeef"}}, 2_000
+      after
+        Plug.Cowboy.shutdown(plug_ref)
+      end
+    end
+
+    test "handle_info(:DOWN) replies {:error, :disconnect} for non-read-only orphaned request" do
+      dead_conn = spawn(fn -> :ok end)
+      mon = Process.monitor(dead_conn)
+      assert_receive {:DOWN, ^mon, :process, ^dead_conn, _}, 1_000
+
+      from = {self(), make_ref()}
+      ref = elem(from, 1)
+
+      state = %NodeProxy{
+        chain: Chains.Anvil,
+        connections: %{"ws://dead.example/" => dead_conn},
+        lastblock: 0x100,
+        requests: %{
+          78 => %{
+            from: from,
+            method: "eth_sendRawTransaction",
+            params: ["0xabc"],
+            start_ms: System.os_time(:millisecond),
+            conn: dead_conn,
+            ws_url: "ws://dead.example/",
+            tried_urls: MapSet.new(["ws://dead.example/"])
+          }
+        }
+      }
+
+      assert {:noreply, new_state} =
+               NodeProxy.handle_info({:DOWN, make_ref(), :process, dead_conn, :closed}, state)
+
+      assert new_state.connections == %{}
+      assert new_state.requests == %{}
+      assert_receive {^ref, {:error, :disconnect}}, 1_000
+    end
   end
 end
