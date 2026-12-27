@@ -407,7 +407,10 @@ defmodule RemoteChain.NodeProxy do
           {state, 0}
         end
 
-      {:noreply, state |> remove_connection(down_pid) |> schedule_ensure_connections(delay_ms)}
+      {:noreply,
+       state
+       |> remove_connection(down_pid, retry_orphaned?: true)
+       |> schedule_ensure_connections(delay_ms)}
     end
   end
 
@@ -874,18 +877,11 @@ defmodule RemoteChain.NodeProxy do
            fallback_url: fallback_url,
            lastblocks: lastblocks
          },
-         down_pid
+         down_pid,
+         opts \\ []
        ) do
-    requests =
-      Enum.reject(requests, fn {_, %{conn: conn, from: from}} ->
-        if conn == down_pid do
-          GenServer.reply(from, {:error, :disconnect})
-          true
-        else
-          false
-        end
-      end)
-      |> Map.new()
+    {orphaned, remaining} =
+      Enum.split_with(requests, fn {_, %{conn: conn}} -> conn == down_pid end)
 
     removed_urls =
       for {url, pid} <- connections, pid == down_pid, do: url
@@ -903,14 +899,67 @@ defmodule RemoteChain.NodeProxy do
     {new_fallback, new_fallback_url} =
       if fallback == down_pid, do: {nil, nil}, else: {fallback, fallback_url}
 
-    %{
+    state = %{
       state
       | connections: new_connections,
-        requests: requests,
+        requests: Map.new(remaining),
         lastblocks: lastblocks,
         fallback: new_fallback,
         fallback_url: new_fallback_url
     }
+
+    if Keyword.get(opts, :retry_orphaned?, false) do
+      Enum.reduce(orphaned, state, fn {_id, req}, acc ->
+        retry_or_disconnect_orphaned(acc, req, removed_urls, down_pid)
+      end)
+    else
+      Enum.each(orphaned, fn {_id, %{from: from}} ->
+        GenServer.reply(from, {:error, :disconnect})
+      end)
+
+      state
+    end
+  end
+
+  defp retry_or_disconnect_orphaned(state, req, removed_urls, down_pid) do
+    method = Map.get(req, :method)
+    params = Map.get(req, :params)
+
+    if read_only_method?(method) and is_list(params) do
+      tried_urls =
+        Enum.reduce(removed_urls, Map.get(req, :tried_urls, MapSet.new()), &MapSet.put(&2, &1))
+
+      case pick_retry_connection(state, tried_urls, down_pid) do
+        {:ok, retry_url, retry_conn} ->
+          next_id = state.req + 1
+          next_tried = if retry_url, do: MapSet.put(tried_urls, retry_url), else: tried_urls
+
+          send_request(
+            %{state | req: next_id},
+            retry_conn,
+            next_id,
+            method,
+            params,
+            req.from,
+            next_tried
+          )
+
+        :none ->
+          maybe_http_fallback(
+            state.chain,
+            method,
+            params,
+            req.from,
+            {:error, :disconnect},
+            state.lastblock
+          )
+
+          state
+      end
+    else
+      GenServer.reply(req.from, {:error, :disconnect})
+      state
+    end
   end
 
   @doc false
