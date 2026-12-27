@@ -776,9 +776,13 @@ defmodule RemoteChain.RPCCache do
     end
   end
 
-  def resolve_block(chain, "latest"), do: block_number(chain)
+  def resolve_block(chain, tag) when tag in ["latest", "pending", "safe", "finalized"],
+    do: block_number(chain)
+
+  def resolve_block(_chain, "earliest"), do: 0
   def resolve_block(_chain, block) when is_integer(block), do: block
   def resolve_block(_chain, "0x" <> _ = block), do: Base16.decode_int(block)
+  def resolve_block(_chain, _invalid), do: throw(:bad_request)
 
   defp name(nil), do: raise("Chain `nil` not found")
 

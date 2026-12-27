@@ -727,7 +727,7 @@ defmodule RemoteChain.NodeProxy do
   end
 
   defp maybe_http_fallback(chain, method, params, from, default_reply, lastblock) do
-    endpoints = RemoteChain.rpc_endpoints(chain) || []
+    endpoints = RemoteChain.rpc_endpoints(chain)
 
     if read_only_method?(method) and endpoints != [] do
       pinned_params = pin_latest_block(method, params, lastblock)
@@ -848,7 +848,7 @@ defmodule RemoteChain.NodeProxy do
 
   defp has_available_ws_url?(%NodeProxy{chain: chain} = state) do
     state = prune_expired_cooldowns(state)
-    urls = MapSet.new(RemoteChain.ws_endpoints(chain) || [])
+    urls = MapSet.new(RemoteChain.ws_endpoints(chain))
     cooled_down = MapSet.new(Map.keys(state.cooldowns))
     MapSet.size(MapSet.difference(urls, cooled_down)) > 0
   end
@@ -1085,7 +1085,7 @@ defmodule RemoteChain.NodeProxy do
 
     # Canonical path: RemoteChain (env) -> ChainImpl -> ChainList.
     # Do not call ChainList directly here; that skips CHAINS_*_WS overrides.
-    urls = MapSet.new(RemoteChain.ws_endpoints(chain) || [])
+    urls = MapSet.new(RemoteChain.ws_endpoints(chain))
     existing = MapSet.new(Map.keys(connections))
     cooled_down = MapSet.new(Map.keys(cooldowns))
     available_urls = MapSet.difference(urls, cooled_down)
