@@ -327,7 +327,7 @@ defmodule Network.Rpc do
                total_bytes: Enum.map(tickets, &Ticket.total_bytes/1) |> Enum.sum(),
                total_connections: Enum.map(tickets, &Ticket.total_connections/1) |> Enum.sum(),
                total_score: Enum.map(tickets, &Ticket.score/1) |> Enum.sum(),
-               state: Contract.Registry.fleet(chain_id, fleet, encode16(block))
+               state: Contract.Registry.fleet(chain_id, fleet, Base16.encode(block, short: true))
              }}
           end)
           |> Map.new()
