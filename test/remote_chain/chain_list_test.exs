@@ -294,6 +294,26 @@ defmodule RemoteChain.ChainListTest do
         end
       )
     end
+
+    test "returns false promptly without Globals.await timeout log on unreachable ws port" do
+      {:ok, sock} = :gen_tcp.listen(0, [])
+      {:ok, port} = :inet.port(sock)
+      :gen_tcp.close(sock)
+
+      url = "ws://127.0.0.1:#{port}/ws"
+
+      {result, elapsed, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          started = System.monotonic_time(:millisecond)
+          res = RemoteChain.ChainList.do_test?(url, Chains.Anvil)
+          {res, System.monotonic_time(:millisecond) - started}
+        end)
+        |> then(fn {{res, ms}, log} -> {res, ms, log} end)
+
+      assert result == false
+      assert elapsed < 4_500
+      refute log =~ "Timeout waiting for"
+    end
   end
 
   describe "chain_id_matches?/2" do
@@ -389,7 +409,59 @@ defmodule RemoteChain.ChainListTest do
       assert warm_ws == [extra_ws]
       refute dead_ws in warm_ws
       # WS-looking additional must land in :ws, not poison the rpc list when grouped.
-      assert warm_rpc == nil or dead_rpc not in warm_rpc
+      assert warm_rpc == []
+    end
+
+    test "ws_endpoints/2 and rpc_endpoints/2 return [] instead of nil when none exist" do
+      chain_id = Chains.Anvil.chain_id()
+      Globals.put(@loaded_key, true)
+      Globals.put(cache_key(chain_id), %{"chainId" => chain_id, "rpc" => []})
+      Globals.put(endpoint_cache_key(chain_id), [])
+
+      on_exit(fn ->
+        Globals.pop(cache_key(chain_id))
+        clear_chain_cache()
+      end)
+
+      assert RemoteChain.ChainList.ws_endpoints(Chains.Anvil) == []
+      assert RemoteChain.ChainList.rpc_endpoints(Chains.Anvil) == []
+    end
+
+    test "refresh_endpoint_cache preserves non-empty cache when probe pass returns []" do
+      chain_id = Chains.Anvil.chain_id()
+      healthy = ["wss://healthy-cached.invalid/ws"]
+
+      with_http_mock([chain_id_error: true], fn dead_url ->
+        Globals.put(@loaded_key, true)
+
+        Globals.put(cache_key(chain_id), %{"chainId" => chain_id, "rpc" => [%{"url" => dead_url}]})
+
+        Globals.put(endpoint_cache_key(chain_id), healthy)
+
+        on_exit(fn ->
+          Globals.pop(cache_key(chain_id))
+          Globals.pop({RemoteChain.ChainList, :test, dead_url})
+          clear_chain_cache()
+        end)
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert RemoteChain.ChainList.filter_endpoints([dead_url], Chains.Anvil) == healthy
+
+            assert eventually(
+                     fn ->
+                       match?({false, _}, Globals.get({RemoteChain.ChainList, :test, dead_url}))
+                     end,
+                     2_000
+                   )
+
+            # Give refresh_endpoint_cache a moment after probe_pass writes the verdict.
+            Process.sleep(50)
+          end)
+
+        assert Globals.get(endpoint_cache_key(chain_id)) == healthy
+        assert log =~ "keeping cached list"
+      end)
     end
 
     test "deduplicates filtered chainlist and additional URLs" do
@@ -530,6 +602,21 @@ defmodule RemoteChain.ChainListTest do
         )
 
       assert result == ["https://good.invalid/rpc"]
+    end
+
+    test "template URLs and dead Base WS domains are dropped from the cold-cache path" do
+      result =
+        RemoteChain.ChainList.filter_endpoints(
+          [
+            "wss://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}",
+            "wss://base.callstaticrpc.com",
+            "wss://0xrpc.io/base",
+            "wss://good.invalid/ws"
+          ],
+          Chains.Anvil
+        )
+
+      assert result == ["wss://good.invalid/ws"]
     end
   end
 

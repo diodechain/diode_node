@@ -116,9 +116,9 @@ defmodule RemoteChain do
 
   defp maybe_override(name, chain, key) do
     case System.get_env(name) do
-      nil -> apply(chainimpl(chain), key, [])
+      nil -> List.wrap(apply(chainimpl(chain), key, []))
       "!" <> value -> String.split(value)
-      "+" <> value -> String.split(value) ++ apply(chainimpl(chain), key, [])
+      "+" <> value -> String.split(value) ++ List.wrap(apply(chainimpl(chain), key, []))
       value -> String.split(value)
     end
   end
