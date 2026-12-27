@@ -1586,5 +1586,27 @@ defmodule RemoteChain.NodeProxyTest do
       assert NodeProxy.pin_latest_block("eth_getBlockByNumber", ["latest", false], 0) ==
                ["latest", false]
     end
+
+    test "transient_rpc_error?/1 treats per-provider historical restrictions as retryable" do
+      assert NodeProxy.transient_rpc_error?(%{
+               "error" => %{
+                 "code" => -32601,
+                 "message" =>
+                   "public endpoint only serves recent blocks (last 1024). Register at blockreq.com for historical / archive access."
+               }
+             })
+
+      assert NodeProxy.transient_rpc_error?(%{
+               "error" => %{"code" => -32000, "message" => "pruned history unavailable"}
+             })
+
+      assert NodeProxy.transient_rpc_error?(%{
+               "error" => %{"code" => -32000, "message" => "upgrade for archive access"}
+             })
+
+      refute NodeProxy.transient_rpc_error?(%{
+               "error" => %{"code" => 3, "message" => "execution reverted"}
+             })
+    end
   end
 end

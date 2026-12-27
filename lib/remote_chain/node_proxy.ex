@@ -632,7 +632,10 @@ defmodule RemoteChain.NodeProxy do
 
     rate_limited_response?(response) or
       code == -32001 or
-      String.contains?(message, "block not found")
+      String.contains?(message, "block not found") or
+      String.contains?(message, "only serves recent blocks") or
+      String.contains?(message, "pruned history") or
+      String.contains?(message, "archive access")
   end
 
   def transient_rpc_error?(_), do: false

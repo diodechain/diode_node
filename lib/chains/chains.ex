@@ -155,9 +155,24 @@ defmodule Chains do
     )
   end
 
+  @doc """
+  Child spec for the supervised `:chains_epoch_block_cache` ETS LRU table so
+  cached epoch block lookups persist across ephemeral request processes.
+  """
+  def epoch_block_cache_spec do
+    %{
+      id: @epoch_block_cache,
+      start: {DiodeClient.ETSLru, :start_link, [@epoch_block_cache, 512]}
+    }
+  end
+
   defp ensure_epoch_block_cache() do
     if :ets.info(@epoch_block_cache) == :undefined do
-      DiodeClient.ETSLru.new(@epoch_block_cache, 512)
+      try do
+        DiodeClient.ETSLru.new(@epoch_block_cache, 512)
+      rescue
+        ArgumentError -> :ok
+      end
     end
   end
 
