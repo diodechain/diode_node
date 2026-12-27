@@ -6,7 +6,7 @@ defmodule RemoteChain.RPC do
 
   def get_proof(chain, address, keys, block \\ "latest") do
     # requires https://eips.ethereum.org/EIPS/eip-1186
-    rpc!(chain, "eth_getProof", [address, keys, block])
+    rpc!(chain, "eth_getProof", [address, keys, encode_block(block)])
   end
 
   def block_number(chain) do
@@ -14,15 +14,15 @@ defmodule RemoteChain.RPC do
   end
 
   def get_block_by_number(chain, block \\ "latest", with_transactions \\ false) do
-    rpc!(chain, "eth_getBlockByNumber", [block, with_transactions])
+    rpc!(chain, "eth_getBlockByNumber", [encode_block(block), with_transactions])
   end
 
   def get_storage_at(chain, address, slot, block \\ "latest") do
-    rpc!(chain, "eth_getStorageAt", [address, slot, block])
+    rpc!(chain, "eth_getStorageAt", [address, slot, encode_block(block)])
   end
 
   def get_code(chain, address, block \\ "latest") do
-    rpc!(chain, "eth_getCode", [address, block])
+    rpc!(chain, "eth_getCode", [address, encode_block(block)])
   end
 
   @doc """
@@ -33,6 +33,7 @@ defmodule RemoteChain.RPC do
     if addresses == [] do
       []
     else
+      block = encode_block(block)
       calls = Enum.map(addresses, fn address -> {:rpc, "eth_getCode", [address, block]} end)
 
       RemoteChain.Util.batch_call(RemoteChain.NodeProxy.name(chain), calls, 25_000)
@@ -56,7 +57,7 @@ defmodule RemoteChain.RPC do
   end
 
   def get_transaction_count(chain, address, block \\ "latest") do
-    rpc!(chain, "eth_getTransactionCount", [address, block])
+    rpc!(chain, "eth_getTransactionCount", [address, encode_block(block)])
   end
 
   def get_transaction_by_hash(chain, hash) do
@@ -64,7 +65,7 @@ defmodule RemoteChain.RPC do
   end
 
   def get_balance(chain, address, block \\ "latest") do
-    rpc!(chain, "eth_getBalance", [address, block])
+    rpc!(chain, "eth_getBalance", [address, encode_block(block)])
   end
 
   def gas_price(chain) do
@@ -123,17 +124,67 @@ defmodule RemoteChain.RPC do
     end
   end
 
-  def call(chain, opts \\ []) do
+  @doc false
+  # Ethereum JSON-RPC QUANTITY values must be lowercase hex with no leading zeros
+  # (except "0x0"). Strict RPC nodes (including Base) reject values like
+  # "0x0482d87d" with -32602 invalid params.
+  def encode_quantity(value) when is_integer(value) and value >= 0 do
+    Base16.encode(value, short: true)
+  end
+
+  def encode_quantity(<<prefix::binary-size(2), hex::binary>> = value)
+      when prefix in ["0x", "0X"] do
+    if valid_hex?(hex) do
+      case hex |> String.downcase() |> String.trim_leading("0") do
+        "" -> "0x0"
+        trimmed -> "0x" <> trimmed
+      end
+    else
+      value
+    end
+  end
+
+  def encode_quantity(other), do: other
+
+  @doc false
+  # Block tags ("latest", "earliest", ...), EIP-1898 maps, and 32-byte block
+  # hashes pass through unchanged; integer or shorter hex block numbers are
+  # canonicalized as JSON-RPC QUANTITY values.
+  def encode_block(block) when is_integer(block) and block >= 0 do
+    encode_quantity(block)
+  end
+
+  def encode_block(<<prefix::binary-size(2), hex::binary>> = block)
+      when prefix in ["0x", "0X"] and byte_size(hex) == 64 do
+    block
+  end
+
+  def encode_block(<<prefix::binary-size(2), _::binary>> = block)
+      when prefix in ["0x", "0X"] do
+    encode_quantity(block)
+  end
+
+  def encode_block(other), do: other
+
+  defp valid_hex?(""), do: false
+
+  defp valid_hex?(hex) do
+    for <<byte <- hex>>, reduce: true do
+      acc -> acc and (byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F)
+    end
+  end
+
+  @doc false
+  def build_call_params(opts \\ []) do
     to = Keyword.fetch!(opts, :to)
     data = Keyword.fetch!(opts, :data)
-    block = Keyword.get(opts, :block, "latest")
+    block = Keyword.get(opts, :block, "latest") |> encode_block()
 
     params =
       Enum.reduce([:gas, :gasPrice, :value], %{to: to, data: data}, fn key, params ->
         case opts[key] do
           nil -> params
-          value when is_binary(value) -> Map.put(params, key, value)
-          value -> Map.put(params, key, Base16.encode(value))
+          value -> Map.put(params, key, encode_quantity(value))
         end
       end)
 
@@ -143,11 +194,15 @@ defmodule RemoteChain.RPC do
         "0x" <> _ = from -> Map.put(params, :from, from)
       end
 
-    rpc(chain, "eth_call", [params, block])
+    [params, block]
+  end
+
+  def call(chain, opts \\ []) do
+    rpc(chain, "eth_call", build_call_params(opts))
   end
 
   def debug_trace_call(chain, to, from, data, block \\ "latest") do
-    rpc(chain, "debug_traceCall", [%{to: to, data: data, from: from}, block])
+    rpc(chain, "debug_traceCall", [%{to: to, data: data, from: from}, encode_block(block)])
   end
 
   def debug_trace_transaction(chain, tx_hash) do
@@ -165,6 +220,6 @@ defmodule RemoteChain.RPC do
   end
 
   def estimate_gas(chain, to, data, block \\ "latest") do
-    rpc!(chain, "eth_estimateGas", [%{to: to, data: data}, block])
+    rpc!(chain, "eth_estimateGas", [%{to: to, data: data}, encode_block(block)])
   end
 end
