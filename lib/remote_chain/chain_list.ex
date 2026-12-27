@@ -153,7 +153,8 @@ defmodule RemoteChain.ChainList do
       "curie.radiumblock.co",
       "${",
       "base.callstaticrpc.com",
-      "0xrpc.io/base"
+      "0xrpc.io/base",
+      "blockreq.com"
     ])
   end
 

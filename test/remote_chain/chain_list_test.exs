@@ -611,6 +611,8 @@ defmodule RemoteChain.ChainListTest do
             "wss://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}",
             "wss://base.callstaticrpc.com",
             "wss://0xrpc.io/base",
+            "wss://base-rpc.blockreq.com/v1/rpc/public",
+            "https://base-rpc.blockreq.com/v1/rpc/public",
             "wss://good.invalid/ws"
           ],
           Chains.Anvil

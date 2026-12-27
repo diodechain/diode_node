@@ -289,9 +289,34 @@ defmodule Chains.MoonbeamEpochBlockIntegrationTest do
     end
   end
 
+  describe "epoch_block_cache_spec/1" do
+    test "starts a supervised ETSLru whose entries survive after a writer task exits" do
+      table = :"chains_epoch_block_cache_test_#{System.unique_integer([:positive])}"
+
+      {:ok, sup} =
+        Supervisor.start_link([Chains.epoch_block_cache_spec(table)], strategy: :one_for_one)
+
+      on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup, :normal) end)
+
+      assert Task.async(fn ->
+               DiodeClient.ETSLru.put(table, {Chains.Base, 693}, 65_328_122)
+             end)
+             |> Task.await() == 65_328_122
+
+      assert :ets.info(table) != :undefined
+      owner = :ets.info(table, :owner)
+      assert is_pid(owner) and Process.alive?(owner)
+      assert DiodeClient.ETSLru.get(table, {Chains.Base, 693}) == 65_328_122
+    end
+
+    test "Chains.Base.additional_endpoints/0 excludes blockreq.com" do
+      refute Enum.any?(Chains.Base.additional_endpoints(), &String.contains?(&1, "blockreq.com"))
+    end
+  end
+
   defp clear_epoch_block_cache do
     if :ets.info(:chains_epoch_block_cache) != :undefined do
-      :ets.delete_all_objects(:chains_epoch_block_cache)
+      DiodeClient.ETSLru.flush(:chains_epoch_block_cache)
     end
   end
 end
