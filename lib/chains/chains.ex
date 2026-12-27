@@ -21,8 +21,6 @@ defmodule Chains do
   time from 12s to 6s; a single-interval estimate drifts by weeks for older epochs.
   """
   def epoch_block(chain, epoch) when is_atom(chain) do
-    ensure_epoch_block_cache()
-
     DiodeClient.ETSLru.fetch(@epoch_block_cache, {chain, epoch}, fn ->
       epoch_block_uncached(chain, epoch)
     end)
@@ -159,21 +157,11 @@ defmodule Chains do
   Child spec for the supervised `:chains_epoch_block_cache` ETS LRU table so
   cached epoch block lookups persist across ephemeral request processes.
   """
-  def epoch_block_cache_spec do
+  def epoch_block_cache_spec(name \\ @epoch_block_cache) do
     %{
-      id: @epoch_block_cache,
-      start: {DiodeClient.ETSLru, :start_link, [@epoch_block_cache, 512]}
+      id: name,
+      start: {DiodeClient.ETSLru, :start_link, [name, 512]}
     }
-  end
-
-  defp ensure_epoch_block_cache() do
-    if :ets.info(@epoch_block_cache) == :undefined do
-      try do
-        DiodeClient.ETSLru.new(@epoch_block_cache, 512)
-      rescue
-        ArgumentError -> :ok
-      end
-    end
   end
 
   # Approximate inverse of epoch/1; kept for reference and tests.
@@ -377,12 +365,10 @@ defmodule Chains.Base do
       wss://base-rpc.publicnode.com
       wss://base.gateway.tenderly.co
       wss://base.drpc.org
-      wss://base-rpc.blockreq.com/v1/rpc/public
       https://mainnet.base.org
       https://base-rpc.publicnode.com
       https://base.drpc.org
       https://base.gateway.tenderly.co
-      https://base-rpc.blockreq.com/v1/rpc/public
       https://base.public.blockpi.network/v1/rpc/public
     )
   end

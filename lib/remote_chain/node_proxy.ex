@@ -634,7 +634,6 @@ defmodule RemoteChain.NodeProxy do
       code == -32001 or
       String.contains?(message, "block not found") or
       String.contains?(message, "only serves recent blocks") or
-      String.contains?(message, "pruned history") or
       String.contains?(message, "archive access")
   end
 

@@ -1597,11 +1597,12 @@ defmodule RemoteChain.NodeProxyTest do
              })
 
       assert NodeProxy.transient_rpc_error?(%{
-               "error" => %{"code" => -32000, "message" => "pruned history unavailable"}
+               "error" => %{"code" => -32000, "message" => "upgrade for archive access"}
              })
 
-      assert NodeProxy.transient_rpc_error?(%{
-               "error" => %{"code" => -32000, "message" => "upgrade for archive access"}
+      # Preserve pruned-history errors so Chains.safe_blocktime/2 can clamp search bounds.
+      refute NodeProxy.transient_rpc_error?(%{
+               "error" => %{"code" => -32000, "message" => "pruned history unavailable"}
              })
 
       refute NodeProxy.transient_rpc_error?(%{
