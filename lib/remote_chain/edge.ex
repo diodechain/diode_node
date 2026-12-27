@@ -89,32 +89,21 @@ defmodule RemoteChain.Edge do
         |> response()
 
       ["getaccount", block, address] ->
+        addr = hex_address(address)
+        block_ref = hex_blockref(chain, block)
+
         code =
-          RemoteChain.RPCCache.get_code(chain, hex_address(address), hex_blockref(chain, block))
+          RemoteChain.RPCCache.get_code(chain, addr, block_ref)
           |> Base16.decode()
 
-        storage_root =
-          RemoteChain.RPCCache.get_account_root(
-            chain,
-            hex_address(address),
-            hex_blockref(chain, block)
-          )
-          |> Base16.decode()
+        storage_root = resolve_storage_root(chain, addr, block_ref, code)
 
         response(%{
           nonce:
-            RemoteChain.RPCCache.get_transaction_count(
-              chain,
-              hex_address(address),
-              hex_blockref(chain, block)
-            )
+            RemoteChain.RPCCache.get_transaction_count(chain, addr, block_ref)
             |> Base16.decode(),
           balance:
-            RemoteChain.RPCCache.get_balance(
-              chain,
-              hex_address(address),
-              hex_blockref(chain, block)
-            )
+            RemoteChain.RPCCache.get_balance(chain, addr, block_ref)
             |> Base16.decode(),
           storage_root: storage_root,
           code: Hash.keccak_256(code)
@@ -210,6 +199,17 @@ defmodule RemoteChain.Edge do
       _ ->
         Logger.error("Unhandled message: #{inspect(msg)}")
         error("bad input")
+    end
+  end
+
+  @doc false
+  def resolve_storage_root(chain, address, block_ref, code) do
+    if code == <<>> and
+         RemoteChain.chainimpl(chain) not in [Chains.Diode, Chains.DiodeDev, Chains.DiodeStaging] do
+      <<>>
+    else
+      RemoteChain.RPCCache.get_account_root(chain, address, block_ref)
+      |> Base16.decode()
     end
   end
 

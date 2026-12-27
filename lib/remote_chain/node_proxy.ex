@@ -12,7 +12,22 @@ defmodule RemoteChain.NodeProxy do
   require Logger
   @default_timeout 25_000
   @rate_limit_reconnect_ms 15_000
+  @rate_limit_cooldown_ms 60_000
+  @max_pool_size 3
+  @max_http_fallback_endpoints 3
+  @http_fallback_opts [receive_timeout: 5_000, connect_options: [timeout: 3_000]]
   @security_level 1
+  @read_only_methods [
+    "eth_call",
+    "eth_getStorageAt",
+    "eth_getBlockByNumber",
+    "eth_getBalance",
+    "eth_getTransactionCount",
+    "eth_getCode",
+    "eth_blockNumber",
+    "eth_chainId",
+    "eth_gasPrice"
+  ]
 
   # A request that has gone unanswered for this multiple of the caller
   # timeout marks its WSConn as unresponsive. By then (5 x 25s = 125s)
@@ -47,7 +62,8 @@ defmodule RemoteChain.NodeProxy do
     subscriptions: %{},
     log: nil,
     fallback: nil,
-    fallback_url: nil
+    fallback_url: nil,
+    cooldowns: %{}
   ]
 
   def start_link(chain) do
@@ -138,7 +154,16 @@ defmodule RemoteChain.NodeProxy do
         {:noreply, %{state | req: id}}
 
       {:error, :no_ready_connection} ->
-        {:reply, {:error, :disconnect}, state}
+        maybe_http_fallback(
+          state.chain,
+          method,
+          params,
+          from,
+          {:error, :disconnect},
+          state.lastblock
+        )
+
+        {:noreply, state}
     end
   end
 
@@ -146,19 +171,41 @@ defmodule RemoteChain.NodeProxy do
     {:reply, pending_request_info(state, caller_pid), state}
   end
 
-  # Prefer WSConns that finished `handle_connect/2` (see `WSConn.ready?/1`).
+  # Prefer WSConns that finished `handle_connect/2` (see `WSConn.ready?/1`)
+  # and are not currently in rate-limit cooldown.
   @doc false
-  def pick_connection(%NodeProxy{connections: connections, fallback: fallback}) do
-    ready =
+  def pick_connection(%NodeProxy{
+        connections: connections,
+        fallback: fallback,
+        fallback_url: fallback_url,
+        cooldowns: cooldowns
+      }) do
+    now = System.monotonic_time(:millisecond)
+
+    ready_entries =
       connections
-      |> Map.values()
-      |> Enum.filter(&RemoteChain.WSConn.ready?/1)
+      |> Enum.filter(fn {_url, pid} -> RemoteChain.WSConn.ready?(pid) end)
+
+    healthy_ready =
+      ready_entries
+      |> Enum.reject(fn {url, _pid} -> url_cooling_down?(cooldowns, url, now) end)
+      |> Enum.map(fn {_url, pid} -> pid end)
+
+    all_ready = Enum.map(ready_entries, fn {_url, pid} -> pid end)
+    fallback_ready? = fallback != nil and RemoteChain.WSConn.ready?(fallback)
+    fallback_healthy? = fallback_ready? and not url_cooling_down?(cooldowns, fallback_url, now)
 
     cond do
-      ready != [] ->
-        {:ok, Enum.random(ready)}
+      healthy_ready != [] ->
+        {:ok, Enum.random(healthy_ready)}
 
-      fallback != nil and RemoteChain.WSConn.ready?(fallback) ->
+      fallback_healthy? ->
+        {:ok, fallback}
+
+      all_ready != [] ->
+        {:ok, Enum.random(all_ready)}
+
+      fallback_ready? ->
         {:ok, fallback}
 
       true ->
@@ -171,6 +218,44 @@ defmodule RemoteChain.NodeProxy do
           [] -> {:error, :no_ready_connection}
           pids -> {:ok, Enum.random(pids)}
         end
+    end
+  end
+
+  @doc false
+  def pick_retry_connection(
+        %NodeProxy{
+          connections: connections,
+          fallback: fallback,
+          fallback_url: fallback_url,
+          cooldowns: cooldowns
+        },
+        tried_urls,
+        tried_conn
+      ) do
+    now = System.monotonic_time(:millisecond)
+
+    candidates =
+      connections
+      |> Enum.reject(fn {url, pid} ->
+        pid == tried_conn or
+          MapSet.member?(tried_urls, url) or
+          url_cooling_down?(cooldowns, url, now) or
+          not RemoteChain.WSConn.ready?(pid)
+      end)
+
+    cond do
+      candidates != [] ->
+        {url, pid} = Enum.random(candidates)
+        {:ok, url, pid}
+
+      fallback != nil and fallback != tried_conn and
+        not url_cooling_down?(cooldowns, fallback_url, now) and
+        (is_nil(fallback_url) or not MapSet.member?(tried_urls, fallback_url)) and
+          RemoteChain.WSConn.ready?(fallback) ->
+        {:ok, fallback_url, fallback}
+
+      true ->
+        :none
     end
   end
 
@@ -307,14 +392,27 @@ defmodule RemoteChain.NodeProxy do
         )
       end
 
-      delay_ms = if rate_limited_disconnect?(reason), do: @rate_limit_reconnect_ms, else: 0
+      {state, delay_ms} =
+        if rate_limited_disconnect?(reason) do
+          removed_urls = conn_urls_for_pid(state, down_pid)
+          state = Enum.reduce(removed_urls, state, &put_cooldown(&2, &1))
+
+          delay =
+            if has_available_ws_url?(state),
+              do: 0,
+              else: @rate_limit_reconnect_ms
+
+          {state, delay}
+        else
+          {state, 0}
+        end
 
       {:noreply, state |> remove_connection(down_pid) |> schedule_ensure_connections(delay_ms)}
     end
   end
 
   def handle_info(
-        {:response, _ws_url, %{"id" => id} = response},
+        {:response, msg_ws_url, %{"id" => id} = response},
         state = %NodeProxy{fallback: fallback}
       ) do
     case Map.pop(state.requests, id) do
@@ -328,32 +426,99 @@ defmodule RemoteChain.NodeProxy do
          method: method,
          params: params,
          conn: conn,
-         ws_url: ws_url,
+         ws_url: req_ws_url,
          request: request
-       }, requests} ->
+       } = req, requests} ->
+        ws_url = req_ws_url || msg_ws_url
+        tried_urls = Map.get(req, :tried_urls, initial_tried_urls(ws_url))
+        tried_urls = if ws_url, do: MapSet.put(tried_urls, ws_url), else: tried_urls
         time_ms = System.os_time(:millisecond) - start_ms
 
         if time_ms > 400 do
-          params =
+          logged_params =
             if method == "dio_edgev2" do
               Base16.decode(hd(params)) |> Rlp.decode!()
             else
               params
             end
 
-          Logger.debug("RPC #{method} #{inspect(params)} via #{ws_url} took #{time_ms}ms")
+          Logger.debug("RPC #{method} #{inspect(logged_params)} via #{ws_url} took #{time_ms}ms")
         end
 
-        if fallback != nil and RemoteChain.WSConn.ready?(fallback) and conn != fallback and
-             is_fallback_candidate(method, response) do
-          Logger.info("RPC #{method} #{inspect(params)} retrying with fallback")
-          state = send_request(%{state | requests: requests}, fallback, id, method, params, from)
-          {:noreply, state}
-        else
-          log_rpc_call(state.log, request, response)
-          GenServer.reply(from, response)
-          {:noreply, %{state | requests: requests}}
+        state = %{state | requests: requests}
+
+        state =
+          if rate_limited_response?(response) and not is_nil(ws_url) do
+            state = put_cooldown(state, ws_url)
+
+            if has_available_ws_url?(state) do
+              schedule_ensure_connections(state, 0)
+            else
+              state
+            end
+          else
+            state
+          end
+
+        cond do
+          rate_limited_response?(response) or transient_rpc_error?(response) ->
+            handle_transient_response(
+              state,
+              id,
+              method,
+              params,
+              from,
+              request,
+              response,
+              tried_urls,
+              conn
+            )
+
+          fallback != nil and RemoteChain.WSConn.ready?(fallback) and conn != fallback and
+              is_fallback_candidate(method, response) ->
+            Logger.info("RPC #{method} #{inspect(params)} retrying with fallback")
+
+            next_tried =
+              if state.fallback_url,
+                do: MapSet.put(tried_urls, state.fallback_url),
+                else: tried_urls
+
+            state = send_request(state, fallback, id, method, params, from, next_tried)
+            {:noreply, state}
+
+          true ->
+            log_rpc_call(state.log, request, response)
+            GenServer.reply(from, response)
+            {:noreply, state}
         end
+    end
+  end
+
+  defp handle_transient_response(
+         state,
+         id,
+         method,
+         params,
+         from,
+         request,
+         response,
+         tried_urls,
+         conn
+       ) do
+    case pick_retry_connection(state, tried_urls, conn) do
+      {:ok, retry_url, retry_conn} ->
+        Logger.info(
+          "RPC #{method} #{inspect(params)} retrying transient error on #{retry_url || inspect(retry_conn)}"
+        )
+
+        next_tried = if retry_url, do: MapSet.put(tried_urls, retry_url), else: tried_urls
+        state = send_request(state, retry_conn, id, method, params, from, next_tried)
+        {:noreply, state}
+
+      :none ->
+        log_rpc_call(state.log, request, response)
+        maybe_http_fallback(state.chain, method, params, from, response, state.lastblock)
+        {:noreply, state}
     end
   end
 
@@ -448,12 +613,146 @@ defmodule RemoteChain.NodeProxy do
     end
   end
 
+  @doc false
+  def rate_limited_response?(%{"error" => error}) when is_map(error) do
+    code = error["code"]
+    message = (error["message"] || "") |> to_string() |> String.downcase()
+
+    code in [-32005, -32029, 429] or
+      String.contains?(message, "rate limit") or
+      String.contains?(message, "too many requests")
+  end
+
+  def rate_limited_response?(_), do: false
+
+  @doc false
+  def transient_rpc_error?(%{"error" => error} = response) when is_map(error) do
+    code = error["code"]
+    message = (error["message"] || "") |> to_string() |> String.downcase()
+
+    rate_limited_response?(response) or
+      code == -32001 or
+      String.contains?(message, "block not found")
+  end
+
+  def transient_rpc_error?(_), do: false
+
+  @doc false
+  def read_only_method?(method), do: method in @read_only_methods
+
+  @doc false
+  def execution_reverted_error?(error) when is_map(error) do
+    code = error["code"]
+    message = (error["message"] || "") |> to_string() |> String.downcase()
+
+    code == 3 or String.contains?(message, "execution reverted")
+  end
+
+  def execution_reverted_error?(_), do: false
+
+  @doc false
+  def pin_latest_block(method, params, lastblock)
+      when is_integer(lastblock) and lastblock > 0 and is_list(params) do
+    hex = Base16.encode(lastblock, short: true)
+
+    case {method, params} do
+      {"eth_getBlockByNumber", ["latest" | rest]} ->
+        [hex | rest]
+
+      {m, [arg0, "latest" | rest]}
+      when m in ["eth_call", "eth_getBalance", "eth_getTransactionCount", "eth_getCode"] ->
+        [arg0, hex | rest]
+
+      {"eth_getStorageAt", [addr, slot, "latest" | rest]} ->
+        [addr, slot, hex | rest]
+
+      _ ->
+        params
+    end
+  end
+
+  def pin_latest_block(_method, params, _lastblock), do: params
+
+  @doc false
+  def http_fallback_opts(), do: @http_fallback_opts
+
+  defp default_http_rpc(url, method, params) do
+    RemoteChain.HTTP.rpc(url, method, params, @http_fallback_opts)
+  end
+
+  @doc false
+  def run_http_fallback(
+        endpoints,
+        method,
+        params,
+        from,
+        default_reply,
+        rpc_fun \\ &default_http_rpc/3
+      ) do
+    result =
+      Enum.reduce_while(endpoints, nil, fn url, acc ->
+        case rpc_fun.(url, method, params) do
+          {:ok, nil} ->
+            {:cont, %{"jsonrpc" => "2.0", "id" => 1, "result" => nil}}
+
+          {:ok, value} ->
+            {:halt, %{"jsonrpc" => "2.0", "id" => 1, "result" => value}}
+
+          {:error, error} ->
+            cond do
+              execution_reverted_error?(error) ->
+                {:halt, %{"jsonrpc" => "2.0", "id" => 1, "error" => error}}
+
+              is_map(error) and Map.has_key?(error, "code") ->
+                next_acc =
+                  if match?(%{"result" => nil}, acc) do
+                    acc
+                  else
+                    %{"jsonrpc" => "2.0", "id" => 1, "error" => error}
+                  end
+
+                {:cont, next_acc}
+
+              true ->
+                {:cont, acc}
+            end
+        end
+      end)
+
+    case result do
+      %{"result" => _} = ok -> GenServer.reply(from, ok)
+      %{"error" => _} = err -> GenServer.reply(from, err)
+      _ -> GenServer.reply(from, default_reply)
+    end
+  end
+
+  defp maybe_http_fallback(chain, method, params, from, default_reply, lastblock) do
+    endpoints = RemoteChain.rpc_endpoints(chain) || []
+
+    if read_only_method?(method) and endpoints != [] do
+      pinned_params = pin_latest_block(method, params, lastblock)
+      selected = endpoints |> Enum.shuffle() |> Enum.take(@max_http_fallback_endpoints)
+
+      Task.start(fn ->
+        run_http_fallback(selected, method, pinned_params, from, default_reply)
+      end)
+
+      :spawned
+    else
+      GenServer.reply(from, default_reply)
+      :replied
+    end
+  end
+
+  defp log_rpc_call(nil, _request, _response), do: :ok
+
   defp log_rpc_call(log, request, response) do
     ts = DateTime.utc_now() |> DateTime.to_iso8601()
     RotatingFile.write(log, "#{ts} #{request} #{rpc_log_status(response)}\n")
   end
 
-  defp send_request(state, conn, id, method, params, from) do
+  @doc false
+  def send_request(state, conn, id, method, params, from, tried_urls \\ nil) do
     request =
       %{
         "jsonrpc" => "2.0",
@@ -463,6 +762,9 @@ defmodule RemoteChain.NodeProxy do
       }
       |> Poison.encode!()
 
+    ws_url = conn_url(state, conn)
+    tried_urls = tried_urls || initial_tried_urls(ws_url)
+    tried_urls = if ws_url, do: MapSet.put(tried_urls, ws_url), else: tried_urls
     ret = RemoteChain.WSConn.send_request(conn, request)
 
     if :ok == ret do
@@ -473,7 +775,8 @@ defmodule RemoteChain.NodeProxy do
           params: params,
           start_ms: System.os_time(:millisecond),
           conn: conn,
-          ws_url: conn_url(state, conn),
+          ws_url: ws_url,
+          tried_urls: tried_urls,
           request: request
         })
 
@@ -483,9 +786,71 @@ defmodule RemoteChain.NodeProxy do
         "Failed to send request to #{inspect(conn)}: #{inspect(request)}: #{inspect(ret)}"
       )
 
-      GenServer.reply(from, {:error, :disconnect})
-      handle_failed_send(state, conn)
+      state = handle_failed_send(state, conn)
+
+      case pick_retry_connection(state, tried_urls, conn) do
+        {:ok, retry_url, retry_conn} ->
+          next_tried = if retry_url, do: MapSet.put(tried_urls, retry_url), else: tried_urls
+          send_request(state, retry_conn, id, method, params, from, next_tried)
+
+        :none ->
+          maybe_http_fallback(
+            state.chain,
+            method,
+            params,
+            from,
+            {:error, :disconnect},
+            state.lastblock
+          )
+
+          state
+      end
     end
+  end
+
+  defp initial_tried_urls(nil), do: MapSet.new()
+  defp initial_tried_urls(url), do: MapSet.new([url])
+
+  defp put_cooldown(%NodeProxy{cooldowns: cooldowns} = state, url) when is_binary(url) do
+    until_ms = System.monotonic_time(:millisecond) + @rate_limit_cooldown_ms
+    %{state | cooldowns: Map.put(cooldowns, url, until_ms)}
+  end
+
+  defp put_cooldown(state, _url), do: state
+
+  defp prune_expired_cooldowns(%NodeProxy{cooldowns: cooldowns} = state) do
+    now = System.monotonic_time(:millisecond)
+
+    active =
+      cooldowns
+      |> Enum.filter(fn {_url, until_ms} -> until_ms > now end)
+      |> Map.new()
+
+    %{state | cooldowns: active}
+  end
+
+  defp url_cooling_down?(cooldowns, url, now) when is_binary(url) do
+    case Map.get(cooldowns, url) do
+      until_ms when is_integer(until_ms) -> until_ms > now
+      _ -> false
+    end
+  end
+
+  defp url_cooling_down?(_cooldowns, _url, _now), do: false
+
+  defp conn_urls_for_pid(
+         %NodeProxy{connections: connections, fallback: fallback, fallback_url: fallback_url},
+         pid
+       ) do
+    urls = for {url, p} <- connections, p == pid, do: url
+    if fallback == pid and not is_nil(fallback_url), do: [fallback_url | urls], else: urls
+  end
+
+  defp has_available_ws_url?(%NodeProxy{chain: chain} = state) do
+    state = prune_expired_cooldowns(state)
+    urls = MapSet.new(RemoteChain.ws_endpoints(chain) || [])
+    cooled_down = MapSet.new(Map.keys(state.cooldowns))
+    MapSet.size(MapSet.difference(urls, cooled_down)) > 0
   end
 
   # See moduledoc in `node_proxy_test.exs` for the `:not_connected` handshake cases.
@@ -715,13 +1080,21 @@ defmodule RemoteChain.NodeProxy do
   @doc false
   def ensure_connections(state = %NodeProxy{chain: chain}) do
     state = prune_stale_connections(state)
-    %NodeProxy{connections: connections, fallback: fallback} = state
+    state = prune_expired_cooldowns(state)
+    %NodeProxy{connections: connections, fallback: fallback, cooldowns: cooldowns} = state
 
     # Canonical path: RemoteChain (env) -> ChainImpl -> ChainList.
     # Do not call ChainList directly here; that skips CHAINS_*_WS overrides.
-    urls = MapSet.new(RemoteChain.ws_endpoints(chain))
+    urls = MapSet.new(RemoteChain.ws_endpoints(chain) || [])
     existing = MapSet.new(Map.keys(connections))
-    new_urls = MapSet.difference(urls, existing) |> Enum.to_list() |> Enum.shuffle()
+    cooled_down = MapSet.new(Map.keys(cooldowns))
+    available_urls = MapSet.difference(urls, cooled_down)
+    new_urls = MapSet.difference(available_urls, existing) |> Enum.to_list() |> Enum.shuffle()
+    target_size = min(@max_pool_size, MapSet.size(available_urls))
+
+    active_healthy =
+      Enum.count(connections, fn {url, _pid} -> not Map.has_key?(cooldowns, url) end)
+
     fallback_candidates = RemoteChain.ws_fallback_endpoints(chain)
 
     # The fallback must come exclusively from the explicit CHAINS_*_WS_FALLBACK
@@ -736,23 +1109,23 @@ defmodule RemoteChain.NodeProxy do
       end
 
     cond do
-      map_size(connections) < @security_level ->
-        case pick_url(urls, existing, new_urls) do
-          nil ->
-            state
-
-          new_url ->
-            pid = RemoteChain.WSConn.start(self(), chain, new_url)
-            Process.monitor(pid)
-            state = %{state | connections: Map.put(connections, new_url, pid)}
-            ensure_connections(state)
-        end
+      active_healthy < target_size and new_urls != [] ->
+        new_url = pick_url(available_urls, existing, new_urls)
+        pid = RemoteChain.WSConn.start(self(), chain, new_url)
+        Process.monitor(pid)
+        state = %{state | connections: Map.put(connections, new_url, pid)}
+        ensure_connections(state)
 
       fallback == nil and fallback_url != nil ->
         pid = RemoteChain.WSConn.start(self(), chain, fallback_url)
         Process.monitor(pid)
         state = %{state | fallback: pid, fallback_url: fallback_url}
         ensure_connections(state)
+
+      map_size(connections) == 0 and MapSet.size(urls) > 0 and map_size(cooldowns) > 0 ->
+        now = System.monotonic_time(:millisecond)
+        next_expiry = cooldowns |> Map.values() |> Enum.min()
+        schedule_ensure_connections(state, max(next_expiry - now, 1_000))
 
       true ->
         state
