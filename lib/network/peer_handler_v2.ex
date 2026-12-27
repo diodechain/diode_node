@@ -404,6 +404,15 @@ defmodule Network.PeerHandlerV2 do
     end)
   end
 
+  def on_connect_failed(nil, _reason) do
+    :ok
+  end
+
+  def on_connect_failed(node, reason) do
+    log({node, nil}, "down for: #{inspect(reason)}")
+    GenServer.cast(KademliaLight, {:failed_node, node})
+  end
+
   defp map_network_items(items) do
     Enum.map(items, &map_network_item/1)
     |> Enum.filter(fn item -> item.object != nil end)

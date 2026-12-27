@@ -323,7 +323,7 @@ defmodule Network.PortCollection do
         {:ok, do_portclose(pc, port)}
 
       nil ->
-        Logger.error("PortCollection.deny_portopen: port does not exist #{Base16.encode(ref)}")
+        Logger.debug("PortCollection.deny_portopen: port does not exist #{Base16.encode(ref)}")
         {:ok, pc}
     end
   end

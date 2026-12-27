@@ -102,6 +102,11 @@ defmodule Model.TicketSql do
     end)
   end
 
+  def epochs() do
+    query!("SELECT DISTINCT epoch FROM tickets ORDER BY epoch")
+    |> Enum.map(fn [epoch] -> epoch end)
+  end
+
   def tickets(epoch) do
     query!("SELECT device, ticket FROM tickets WHERE epoch = ?1", [epoch])
     |> Enum.map(fn [device, ticket] -> decode_ticket(ticket, device) end)

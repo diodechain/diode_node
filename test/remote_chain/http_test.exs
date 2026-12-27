@@ -109,6 +109,41 @@ defmodule RemoteChain.HTTPTest do
     end
   end
 
+  describe "rpc/4 timeout options" do
+    test "honors receive_timeout option passed to Req.post" do
+      defmodule SlowRpcPlug do
+        import Plug.Conn
+
+        def init(opts), do: opts
+
+        def call(conn, _opts) do
+          Process.sleep(250)
+
+          send_resp(
+            conn,
+            200,
+            Poison.encode!(%{"jsonrpc" => "2.0", "id" => 1, "result" => "0x1"})
+          )
+        end
+      end
+
+      ref = make_ref()
+      {:ok, _pid} = Plug.Cowboy.http(SlowRpcPlug, [], port: 0, ref: ref)
+
+      try do
+        url = "http://127.0.0.1:#{:ranch.get_port(ref)}"
+
+        assert {:error, %Req.TransportError{reason: :timeout}} =
+                 RemoteChain.HTTP.rpc(url, "eth_blockNumber", [],
+                   receive_timeout: 50,
+                   connect_options: [timeout: 50]
+                 )
+      after
+        Plug.Cowboy.shutdown(ref)
+      end
+    end
+  end
+
   describe "rpc!/3" do
     test "returns the result on success" do
       with_rpc([result: "0x1"], fn url ->

@@ -325,7 +325,7 @@ defmodule Network.Rpc do
             state =
               if frozen?,
                 do: nil,
-                else: Contract.Registry.fleet(chain_id, fleet, encode16(block))
+                else: Contract.Registry.fleet(chain_id, fleet, Base16.encode(block, short: true))
 
             {fleet,
              %{

@@ -34,10 +34,7 @@ defmodule FleetValidation do
           :ok
         else
           {:error, reason} ->
-            Logger.warning(
-              "Fleet validation failed on: #{Base16.encode(fleet)} @ #{chain_id}: #{inspect({:error, reason})}"
-            )
-
+            maybe_warn_invalid_fleet(chain_id, fleet, reason)
             Network.DeviceNotify.notify_fleet_issue(ticket, reason)
             :ok
         end
@@ -178,6 +175,20 @@ defmodule FleetValidation do
       diode_l1?(chain_id) -> :ok
       row.registry_exists == 1 -> :ok
       true -> {:error, "unknown fleet"}
+    end
+  end
+
+  defp maybe_warn_invalid_fleet(chain_id, fleet, reason) do
+    key = {:fleet_validation_warn, chain_id, fleet, reason}
+    now = System.os_time(:second)
+    last = Ets.lookup(Diode, key, fn -> 0 end)
+
+    if now - last >= @warn_refresh_seconds do
+      Logger.warning(
+        "Fleet validation failed on: #{Base16.encode(fleet)} @ #{chain_id}: #{inspect({:error, reason})}"
+      )
+
+      Ets.put(Diode, key, now)
     end
   end
 

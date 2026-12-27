@@ -109,4 +109,22 @@ defmodule RemoteChain.EdgeTest do
                Edge.handle_async_msg(Chains.Diode, ["sendmetatransaction", payload], %{})
     end
   end
+
+  describe "resolve_storage_root/4" do
+    test "returns empty binary without calling get_account_root for EOAs on non-Diode chains" do
+      assert Edge.resolve_storage_root(
+               Chains.Base,
+               "0x0000000000000000000000000000000000000001",
+               "0x1",
+               <<>>
+             ) == <<>>
+
+      assert Edge.resolve_storage_root(
+               Chains.Base.chain_id(),
+               "0x0000000000000000000000000000000000000001",
+               "0x1",
+               <<>>
+             ) == <<>>
+    end
+  end
 end
