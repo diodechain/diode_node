@@ -225,7 +225,7 @@ defmodule Network.PeerHandlerV2 do
     ^id = Object.key(server)
 
     if KademliaLight.register_node(state.node_id, server) == nil do
-      raise "Failed to register node #{Wallet.printable(state.node_id)} with stale block_number=#{Object.block_number(server)}"
+      raise "Failed to register node #{Wallet.printable(state.node_id)} (stale block_number=#{Object.block_number(server)}, time=#{inspect(Model.KademliaSql.server_time_seconds(server))})"
     end
 
     if Map.has_key?(state, :peer_port) do
