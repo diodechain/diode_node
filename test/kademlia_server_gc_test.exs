@@ -365,15 +365,16 @@ defmodule KademliaServerGcTest do
     refute KademliaSql.stale_server?(classic)
     refute KademliaSql.stale_server?(nil_extra)
 
-    # Corrupt binary in DB or from peer must not crash
+    # Corrupt binary in DB is silenced consistently across read paths and never crashes
     bad_key = <<250::256>>
     KademliaSql.put_object(bad_key, <<1, 2, 3, 4, 5>>)
     refute KademliaSql.stale_server?(<<1, 2, 3, 4, 5>>)
-    assert KademliaSql.object(bad_key) == <<1, 2, 3, 4, 5>>
+    assert KademliaSql.object(bad_key) == nil
+    assert KademliaSql.objects_page(nil, 100) == []
     assert is_list(KademliaSql.scan())
     assert is_integer(KademliaSql.prune_stale_objects())
 
-    # Corrupt binary from stub peer is ignored cleanly by find_value_via_bootstrap_peers
+    # Corrupt binary and non-binary from peers are ignored cleanly and repaired in do_find_value_quorum
     b1 = Wallet.new()
     b2 = Wallet.new()
     good = signed_server(wallet, 16_796_699, System.os_time(:second) * 1_000_000_000, "good.test")
@@ -388,6 +389,43 @@ defmodule KademliaServerGcTest do
              %{Wallet.address!(b1) => p_bad, Wallet.address!(b2) => p_good},
              ring
            ) == good_enc
+
+    # R1 regression: do_find_value_quorum needs_repair must not crash on corrupt/non-binary {:value, val}
+    p_corrupt = Node.new(Wallet.new())
+    p_nonbin = Node.new(Wallet.new())
+    p_valid = Node.new(Wallet.new())
+
+    assert :ok =
+             KademliaSql.sync_registry_nodes([
+               p_corrupt.address,
+               p_nonbin.address,
+               p_valid.address
+             ])
+
+    :ets.insert(:kademlia_network, {:ring, [p_corrupt, p_nonbin, p_valid]})
+    online = %{p_corrupt.address => self(), p_nonbin.address => self(), p_valid.address => self()}
+    parent = self()
+
+    rpc_fun = fn nodes, call ->
+      case call do
+        [:find_value, _] ->
+          Enum.map(nodes, fn
+            %{address: a} when a == p_corrupt.address -> {:value, <<9, 9, 9>>}
+            %{address: a} when a == p_nonbin.address -> {:value, :not_a_binary}
+            %{address: a} when a == p_valid.address -> {:value, good_enc}
+          end)
+
+        [:store, _k, ^good_enc] ->
+          send(parent, {:repaired, Enum.map(nodes, & &1.address)})
+          Enum.map(nodes, fn _ -> ["ok"] end)
+      end
+    end
+
+    assert KademliaLight.find_value_with_rpc(Wallet.address!(wallet), rpc_fun, online) == good_enc
+    assert_receive {:repaired, repaired}
+    assert p_corrupt.address in repaired
+    assert p_nonbin.address in repaired
+    refute p_valid.address in repaired
   end
 
   test "F5: future-skewed signed time is rejected and cannot pin dead endpoints" do
@@ -402,9 +440,19 @@ defmodule KademliaServerGcTest do
     assert KademliaSql.newer_object?(future_srv, now_srv) == true
     assert KademliaSql.newer_object?(now_srv, future_srv) == false
 
-    # Pre-existing future row is silenced and replaced by valid now_srv
+    # Exact upper skew boundary (+3600s allowed, +3601s rejected)
+    at_limit = signed_server(wallet, 16_796_699, (now + 3600) * 1_000_000_000, "limit.test")
+    over_limit = signed_server(wallet, 16_796_699, (now + 3601) * 1_000_000_000, "over.test")
+    refute KademliaSql.stale_server?(at_limit, now - 2 * @day, now + 3600)
+    assert KademliaSql.stale_server?(over_limit, now - 2 * @day, now + 3600)
+
+    # Pre-existing future row is silenced, pruned by prune_stale_objects, and replaced by valid now_srv
     KademliaSql.put_object(hkey, Object.encode!(future_srv))
     assert KademliaSql.object(hkey) == nil
+    assert KademliaSql.prune_stale_objects() == 1
+    assert KademliaSql.stale_object(hkey) == nil
+
+    KademliaSql.put_object(hkey, Object.encode!(future_srv))
     assert KademliaSql.maybe_update_object(hkey, now_srv, false) != nil
     assert Object.Server.host(Object.decode!(KademliaSql.object(hkey))) == "now.test"
   end
@@ -473,8 +521,23 @@ defmodule KademliaServerGcTest do
     assert KademliaSql.get_node(Diode.address()).known_good == true
   end
 
-  test "F4: prune_stale_servers uses chunked scan (>100 rows) and deletes only matching stored_at" do
+  test "F4: prune_stale_servers uses chunked scan (>100 rows) and preserves fresh/self rows" do
     now = System.os_time(:second)
+
+    fresh_keys =
+      for i <- 1..5 do
+        w = Wallet.new()
+        s = signed_server(w, 16_796_699, (now - 30) * 1_000_000_000, "f#{i}.test")
+        k = KademliaLight.hash(Object.key(s))
+        KademliaSql.put_object(k, Object.encode!(s))
+        k
+      end
+
+    self_old =
+      signed_server(Diode.wallet(), 16_796_699, (now - 10 * @day) * 1_000_000_000, "self.test")
+
+    self_key = KademliaRing.key(Diode.wallet())
+    KademliaSql.put_object(self_key, Object.encode!(self_old))
 
     for i <- 1..110 do
       w = Wallet.new()
@@ -483,7 +546,9 @@ defmodule KademliaServerGcTest do
     end
 
     assert KademliaSql.prune_stale_objects() == 110
-    assert KademliaSql.stale_size() == 0
+    assert KademliaSql.stale_size() == 6
+    assert KademliaSql.stale_object(self_key) != nil
+    Enum.each(fresh_keys, fn k -> assert KademliaSql.object(k) != nil end)
   end
 end
 

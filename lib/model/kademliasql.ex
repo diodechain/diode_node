@@ -197,6 +197,15 @@ defmodule Model.KademliaSql do
     _ -> :error
   end
 
+  def safe_decode(_other), do: :error
+
+  defp servable_encoded?(encoded, cutoff, max_future) do
+    case safe_decode(encoded) do
+      {:ok, obj} -> not stale_server?(obj, cutoff, max_future)
+      :error -> false
+    end
+  end
+
   @doc false
   def server_time_ns(object)
       when is_tuple(object) and elem(object, 0) == :server and tuple_size(object) >= 7 do
@@ -324,7 +333,7 @@ defmodule Model.KademliaSql do
 
           true ->
             encoded = BertInt.decode!(object_blob)
-            if stale_server?(encoded, cutoff, max_future), do: 0, else: 1
+            if servable_encoded?(encoded, cutoff, max_future), do: 1, else: 0
         end
 
       if new_kg != current_kg do
@@ -561,14 +570,17 @@ defmodule Model.KademliaSql do
   end
 
   def object(key) do
+    cutoff = stale_silence_deadline()
+    max_future = max_future_server_time_seconds()
+
     case Sql.query!(
            __MODULE__,
            "SELECT object FROM p2p_objects WHERE key = ?1 AND stored_at > ?2",
-           [key, stale_silence_deadline()]
+           [key, cutoff]
          ) do
       [[object_blob]] ->
         encoded = BertInt.decode!(object_blob)
-        if stale_server?(encoded), do: nil, else: encoded
+        if servable_encoded?(encoded, cutoff, max_future), do: encoded, else: nil
 
       [] ->
         nil
@@ -662,10 +674,10 @@ defmodule Model.KademliaSql do
         Enum.reduce(rows, {acc, 0}, fn [key, object_blob], {inner_acc, count} ->
           encoded = BertInt.decode!(object_blob)
 
-          if stale_server?(encoded, cutoff, max_future) do
-            {inner_acc, count}
-          else
+          if servable_encoded?(encoded, cutoff, max_future) do
             {[{key, encoded} | inner_acc], count + 1}
+          else
+            {inner_acc, count}
           end
         end)
 
@@ -679,9 +691,12 @@ defmodule Model.KademliaSql do
   end
 
   defp decode_object_rows(rows) do
+    cutoff = stale_silence_deadline()
+    max_future = max_future_server_time_seconds()
+
     Enum.reduce(rows, [], fn [key, object_blob], acc ->
       encoded = BertInt.decode!(object_blob)
-      if stale_server?(encoded), do: acc, else: [{key, encoded} | acc]
+      if servable_encoded?(encoded, cutoff, max_future), do: [{key, encoded} | acc], else: acc
     end)
     |> Enum.reverse()
   end
@@ -726,7 +741,7 @@ defmodule Model.KademliaSql do
     rows =
       query!(
         """
-        SELECT key, object, stored_at FROM p2p_objects
+        SELECT key, object FROM p2p_objects
         WHERE key != ?1 AND (?2 IS NULL OR key > ?2)
         ORDER BY key ASC
         LIMIT 100
@@ -740,17 +755,21 @@ defmodule Model.KademliaSql do
 
       _ ->
         stale_rows =
-          Enum.filter(rows, fn [_key, object_blob, _stored_at] ->
+          Enum.filter(rows, fn [_key, object_blob] ->
             encoded = BertInt.decode!(object_blob)
             stale_server?(encoded, cutoff, max_future)
           end)
 
-        for [key, _object_blob, stored_at] <- stale_rows do
-          query!("DELETE FROM p2p_objects WHERE key = ?1 AND stored_at = ?2", [key, stored_at])
-        end
+        deleted =
+          Enum.reduce(stale_rows, 0, fn [key, object_blob], count ->
+            # Guard against concurrent same-second refresh by matching the exact blob
+            query!("DELETE FROM p2p_objects WHERE key = ?1 AND object = ?2", [key, object_blob])
+            [[n]] = query!("SELECT changes()")
+            count + n
+          end)
 
-        [last_key, _, _] = List.last(rows)
-        new_acc = acc + length(stale_rows)
+        [last_key, _] = List.last(rows)
+        new_acc = acc + deleted
 
         if length(rows) < 100 do
           new_acc

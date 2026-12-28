@@ -820,8 +820,14 @@ defmodule KademliaLight do
             Enum.filter(Enum.zip(replica_remote, results), fn {_node, res} ->
               case res do
                 {:value, val} ->
-                  KademliaSql.stale_server?(val) or
-                    (choose_newer_value(val, best) == best and val != best)
+                  case KademliaSql.safe_decode(val) do
+                    {:ok, obj} ->
+                      KademliaSql.stale_server?(obj) or
+                        (choose_newer_value(val, best) == best and val != best)
+
+                    :error ->
+                      true
+                  end
 
                 _ ->
                   true
