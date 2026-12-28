@@ -836,14 +836,19 @@ defmodule KademliaLight do
     end
   end
 
-  defp append_value_response({:value, value}, responses), do: [value | responses]
+  defp append_value_response({:value, value}, responses) do
+    if KademliaSql.stale_server?(value), do: responses, else: [value | responses]
+  end
+
   defp append_value_response(_result, responses), do: responses
 
   defp choose_newer_value(value, nil), do: value
 
   defp choose_newer_value(value, best) do
-    if Object.block_number(Object.decode!(best)) >
-         Object.block_number(Object.decode!(value)) do
+    best_obj = Object.decode!(best)
+    value_obj = Object.decode!(value)
+
+    if KademliaSql.newer_object?(value_obj, best_obj) do
       best
     else
       value
@@ -983,18 +988,21 @@ defmodule KademliaLight do
   end
 
   defp merge_local_find_value(key, remote_value) do
-    case KademliaSql.object(key) do
-      nil ->
-        remote_value
-
-      local_ret ->
-        if Object.block_number(Object.decode!(local_ret)) <
-             Object.block_number(Object.decode!(remote_value)) do
-          KademliaSql.put_object(key, remote_value)
+    if KademliaSql.stale_server?(remote_value) do
+      KademliaSql.object(key)
+    else
+      case KademliaSql.object(key) do
+        nil ->
           remote_value
-        else
-          local_ret
-        end
+
+        local_ret ->
+          if KademliaSql.newer_object?(Object.decode!(local_ret), Object.decode!(remote_value)) do
+            KademliaSql.put_object(key, remote_value)
+            remote_value
+          else
+            local_ret
+          end
+      end
     end
   end
 

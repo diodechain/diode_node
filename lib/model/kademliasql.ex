@@ -187,19 +187,88 @@ defmodule Model.KademliaSql do
     )
   end
 
+  @doc false
+  def server_time_ns(object) when is_tuple(object) and elem(object, 0) == :server do
+    val =
+      Enum.find_value(Object.Server.extra(object), fn
+        ["time", v] when is_integer(v) and v > 0 -> v
+        _ -> nil
+      end)
+
+    cond do
+      is_nil(val) -> nil
+      val >= 100_000_000_000_000_000 -> val
+      val >= 100_000_000_000_000 -> val * 1_000
+      val >= 100_000_000_000 -> val * 1_000_000
+      true -> val * 1_000_000_000
+    end
+  end
+
+  def server_time_ns(_object), do: nil
+
+  @doc false
+  def server_time_seconds(object) do
+    case server_time_ns(object) do
+      nil -> nil
+      ns -> div(ns, 1_000_000_000)
+    end
+  end
+
+  @doc false
+  def stale_server?(object_or_encoded, cutoff \\ stale_silence_deadline())
+
+  def stale_server?(encoded, cutoff) when is_binary(encoded) do
+    encoded |> Object.decode!() |> stale_server?(cutoff)
+  end
+
+  def stale_server?(object, cutoff) when is_tuple(object) and elem(object, 0) == :server do
+    case server_time_seconds(object) do
+      t when is_integer(t) -> t < cutoff
+      _ -> false
+    end
+  end
+
+  def stale_server?(_object, _cutoff), do: false
+
+  @doc false
+  def newer_object?(existing_object, new_object) do
+    existing_block = Object.block_number(existing_object)
+    new_block = Object.block_number(new_object)
+
+    cond do
+      existing_block < new_block ->
+        true
+
+      existing_block == new_block and elem(existing_object, 0) == :server and
+          elem(new_object, 0) == :server ->
+        existing_ns = server_time_ns(existing_object)
+        new_ns = server_time_ns(new_object)
+        is_integer(new_ns) and (is_nil(existing_ns) or existing_ns < new_ns)
+
+      true ->
+        false
+    end
+  end
+
+  @doc false
+  def same_object_version?(existing_object, new_object) do
+    if Object.block_number(existing_object) == Object.block_number(new_object) do
+      if elem(existing_object, 0) == :server and elem(new_object, 0) == :server do
+        server_time_ns(existing_object) == server_time_ns(new_object)
+      else
+        true
+      end
+    else
+      false
+    end
+  end
+
   def refresh_known_good_all() do
-    query!(
-      """
-      UPDATE p2p_nodes SET known_good = CASE
-        WHEN EXISTS (
-          SELECT 1 FROM p2p_objects
-          WHERE p2p_objects.key = p2p_nodes.ring_key
-            AND p2p_objects.stored_at > ?1
-        ) THEN 1 ELSE 0 END
-      WHERE on_chain = 1
-      """,
-      [stale_silence_deadline()]
-    )
+    query!("SELECT address, ring_key FROM p2p_nodes WHERE on_chain = 1")
+    |> Enum.each(fn [address, ring_key] ->
+      kg = if object(ring_key) != nil, do: 1, else: 0
+      query!("UPDATE p2p_nodes SET known_good = ?1 WHERE address = ?2", [kg, address])
+    end)
   end
 
   def refresh_known_good(address) do
@@ -378,37 +447,40 @@ defmodule Model.KademliaSql do
     hkey = KademliaLight.hash(Object.key(object))
     # Checking that we got a valid object
     if key == nil or key == hkey do
-      # querying stale objects to ensure we won't re-store a stale object
-      case stale_object_ext(hkey) do
-        nil ->
-          put_object(hkey, Object.Wire.encode!(object))
+      if stale_server?(object) do
+        nil
+      else
+        # querying stale objects to ensure we won't re-store a stale object
+        case stale_object_ext(hkey) do
+          nil ->
+            put_object(hkey, Object.Wire.encode!(object))
 
-        {existing, stale?} ->
-          existing_object = Object.decode!(existing)
+          {existing, stale?} ->
+            existing_object = Object.decode!(existing)
 
-          case {Object.modname(existing_object), Object.modname(object)} do
-            {Object.TicketV1, Object.TicketV2} ->
-              put_object(hkey, Object.Wire.encode!(object))
-
-            {Object.TicketV2, Object.TicketV1} ->
-              existing_object
-
-            _ ->
-              if Object.block_number(existing_object) < Object.block_number(object) do
+            case {Object.modname(existing_object), Object.modname(object)} do
+              {Object.TicketV1, Object.TicketV2} ->
                 put_object(hkey, Object.Wire.encode!(object))
-              else
-                if force_refresh and
-                     Object.block_number(existing_object) == Object.block_number(object) do
+
+              {Object.TicketV2, Object.TicketV1} ->
+                existing_object
+
+              _ ->
+                if newer_object?(existing_object, object) do
                   put_object(hkey, Object.Wire.encode!(object))
                 else
-                  if stale? do
-                    nil
+                  if force_refresh and same_object_version?(existing_object, object) do
+                    put_object(hkey, Object.Wire.encode!(object))
                   else
-                    existing_object
+                    if stale? do
+                      nil
+                    else
+                      existing_object
+                    end
                   end
                 end
-              end
-          end
+            end
+        end
       end
     end
   end
@@ -432,8 +504,12 @@ defmodule Model.KademliaSql do
            "SELECT object FROM p2p_objects WHERE key = ?1 AND stored_at > ?2",
            [key, stale_silence_deadline()]
          ) do
-      [[object_blob]] -> BertInt.decode!(object_blob)
-      [] -> nil
+      [[object_blob]] ->
+        encoded = BertInt.decode!(object_blob)
+        if stale_server?(encoded), do: nil, else: encoded
+
+      [] ->
+        nil
     end
   end
 
@@ -459,7 +535,8 @@ defmodule Model.KademliaSql do
       stale_silence_deadline()
     ])
     |> Enum.reduce([], fn [key, object_blob], acc ->
-      [{key, Object.decode!(BertInt.decode!(object_blob))} | acc]
+      obj = Object.decode!(BertInt.decode!(object_blob))
+      if stale_server?(obj), do: acc, else: [{key, obj} | acc]
     end)
     |> Enum.reverse()
   end
@@ -499,9 +576,11 @@ defmodule Model.KademliaSql do
   end
 
   defp decode_object_rows(rows) do
-    Enum.map(rows, fn [key, object_blob] ->
-      {key, BertInt.decode!(object_blob)}
+    Enum.reduce(rows, [], fn [key, object_blob], acc ->
+      encoded = BertInt.decode!(object_blob)
+      if stale_server?(encoded), do: acc, else: [{key, encoded} | acc]
     end)
+    |> Enum.reverse()
   end
 
   defp await(chain) do
@@ -524,7 +603,31 @@ defmodule Model.KademliaSql do
       Logger.info("Removed #{removed} stale ticket objects")
     end
 
-    removed
+    server_removed = prune_stale_servers(cutoff)
+
+    if server_removed > 0 do
+      refresh_known_good_all()
+      Logger.info("Removed #{server_removed} stale server objects")
+    end
+
+    removed + server_removed
+  end
+
+  defp prune_stale_servers(cutoff) do
+    self = KademliaRing.key(Diode.wallet())
+
+    stale_keys =
+      query!("SELECT key, object FROM p2p_objects WHERE key != ?1", [self])
+      |> Enum.reduce([], fn [key, object_blob], acc ->
+        encoded = BertInt.decode!(object_blob)
+        if stale_server?(encoded, cutoff), do: [key | acc], else: acc
+      end)
+
+    for key <- stale_keys do
+      query!("DELETE FROM p2p_objects WHERE key = ?1", [key])
+    end
+
+    length(stale_keys)
   end
 
   defp prune_stale_chunk(cutoff, acc) do
