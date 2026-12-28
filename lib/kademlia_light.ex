@@ -819,8 +819,12 @@ defmodule KademliaLight do
           needs_repair =
             Enum.filter(Enum.zip(replica_remote, results), fn {_node, res} ->
               case res do
-                {:value, val} -> choose_newer_value(val, best) == best and val != best
-                _ -> true
+                {:value, val} ->
+                  KademliaSql.stale_server?(val) or
+                    (choose_newer_value(val, best) == best and val != best)
+
+                _ ->
+                  true
               end
             end)
             |> Enum.map(&elem(&1, 0))
@@ -837,7 +841,13 @@ defmodule KademliaLight do
   end
 
   defp append_value_response({:value, value}, responses) do
-    if KademliaSql.stale_server?(value), do: responses, else: [value | responses]
+    case KademliaSql.safe_decode(value) do
+      {:ok, obj} ->
+        if KademliaSql.stale_server?(obj), do: responses, else: [value | responses]
+
+      :error ->
+        responses
+    end
   end
 
   defp append_value_response(_result, responses), do: responses

@@ -17,6 +17,9 @@ defmodule Model.KademliaSql do
   # Prune after four days
   @stale_prune_seconds @day_seconds * 4
   def stale_prune_deadline(), do: now_seconds() - @stale_prune_seconds
+  # Reject Server timestamps further ahead than 1 hour of local clock
+  @max_future_skew_seconds 3_600
+  def max_future_server_time_seconds(), do: now_seconds() + @max_future_skew_seconds
 
   def query!(sql, params \\ []) do
     Sql.query!(__MODULE__, sql, params)
@@ -149,7 +152,6 @@ defmodule Model.KademliaSql do
       end
 
       ensure_self_node(now)
-      refresh_known_good_all()
       query!("COMMIT")
     rescue
       exception ->
@@ -157,6 +159,7 @@ defmodule Model.KademliaSql do
         reraise(exception, __STACKTRACE__)
     end
 
+    refresh_known_good_all()
     GenServer.cast(KademliaLight, :reload_ring)
 
     if removed != [] do
@@ -188,19 +191,33 @@ defmodule Model.KademliaSql do
   end
 
   @doc false
-  def server_time_ns(object) when is_tuple(object) and elem(object, 0) == :server do
-    val =
-      Enum.find_value(Object.Server.extra(object), fn
-        ["time", v] when is_integer(v) and v > 0 -> v
-        _ -> nil
-      end)
+  def safe_decode(encoded) when is_binary(encoded) do
+    {:ok, Object.decode!(encoded)}
+  rescue
+    _ -> :error
+  end
 
-    cond do
-      is_nil(val) -> nil
-      val >= 100_000_000_000_000_000 -> val
-      val >= 100_000_000_000_000 -> val * 1_000
-      val >= 100_000_000_000 -> val * 1_000_000
-      true -> val * 1_000_000_000
+  @doc false
+  def server_time_ns(object)
+      when is_tuple(object) and elem(object, 0) == :server and tuple_size(object) >= 7 do
+    case Object.Server.extra(object) do
+      extra when is_list(extra) ->
+        val =
+          Enum.find_value(extra, fn
+            ["time", v] when is_integer(v) and v > 0 -> v
+            _ -> nil
+          end)
+
+        cond do
+          is_nil(val) -> nil
+          val >= 100_000_000_000_000_000 -> val
+          val >= 100_000_000_000_000 -> val * 1_000
+          val >= 100_000_000_000 -> val * 1_000_000
+          true -> val * 1_000_000_000
+        end
+
+      _ ->
+        nil
     end
   end
 
@@ -215,20 +232,28 @@ defmodule Model.KademliaSql do
   end
 
   @doc false
-  def stale_server?(object_or_encoded, cutoff \\ stale_silence_deadline())
+  def stale_server?(
+        object_or_encoded,
+        cutoff \\ stale_silence_deadline(),
+        max_future \\ max_future_server_time_seconds()
+      )
 
-  def stale_server?(encoded, cutoff) when is_binary(encoded) do
-    encoded |> Object.decode!() |> stale_server?(cutoff)
+  def stale_server?(encoded, cutoff, max_future) when is_binary(encoded) do
+    case safe_decode(encoded) do
+      {:ok, obj} -> stale_server?(obj, cutoff, max_future)
+      :error -> false
+    end
   end
 
-  def stale_server?(object, cutoff) when is_tuple(object) and elem(object, 0) == :server do
+  def stale_server?(object, cutoff, max_future)
+      when is_tuple(object) and elem(object, 0) == :server do
     case server_time_seconds(object) do
-      t when is_integer(t) -> t < cutoff
+      t when is_integer(t) -> t < cutoff or t > max_future
       _ -> false
     end
   end
 
-  def stale_server?(_object, _cutoff), do: false
+  def stale_server?(_object, _cutoff, _max_future), do: false
 
   @doc false
   def newer_object?(existing_object, new_object) do
@@ -241,12 +266,23 @@ defmodule Model.KademliaSql do
 
       existing_block == new_block and elem(existing_object, 0) == :server and
           elem(new_object, 0) == :server ->
-        existing_ns = server_time_ns(existing_object)
-        new_ns = server_time_ns(new_object)
+        max_future = max_future_server_time_seconds()
+        existing_ns = valid_server_time_ns(existing_object, max_future)
+        new_ns = valid_server_time_ns(new_object, max_future)
         is_integer(new_ns) and (is_nil(existing_ns) or existing_ns < new_ns)
 
       true ->
         false
+    end
+  end
+
+  defp valid_server_time_ns(object, max_future_s) do
+    case server_time_ns(object) do
+      ns when is_integer(ns) ->
+        if div(ns, 1_000_000_000) > max_future_s, do: nil, else: ns
+
+      _ ->
+        nil
     end
   end
 
@@ -264,10 +300,36 @@ defmodule Model.KademliaSql do
   end
 
   def refresh_known_good_all() do
-    query!("SELECT address, ring_key FROM p2p_nodes WHERE on_chain = 1")
-    |> Enum.each(fn [address, ring_key] ->
-      kg = if object(ring_key) != nil, do: 1, else: 0
-      query!("UPDATE p2p_nodes SET known_good = ?1 WHERE address = ?2", [kg, address])
+    self_addr = Diode.address()
+    cutoff = stale_silence_deadline()
+    max_future = max_future_server_time_seconds()
+
+    query!(
+      """
+      SELECT n.address, n.known_good, o.object
+      FROM p2p_nodes n
+      LEFT JOIN p2p_objects o ON o.key = n.ring_key AND o.stored_at > ?1
+      WHERE n.on_chain = 1
+      """,
+      [cutoff]
+    )
+    |> Enum.each(fn [address, current_kg, object_blob] ->
+      new_kg =
+        cond do
+          address == self_addr ->
+            1
+
+          is_nil(object_blob) ->
+            0
+
+          true ->
+            encoded = BertInt.decode!(object_blob)
+            if stale_server?(encoded, cutoff, max_future), do: 0, else: 1
+        end
+
+      if new_kg != current_kg do
+        query!("UPDATE p2p_nodes SET known_good = ?1 WHERE address = ?2", [new_kg, address])
+      end
     end)
   end
 
@@ -466,7 +528,7 @@ defmodule Model.KademliaSql do
                 existing_object
 
               _ ->
-                if newer_object?(existing_object, object) do
+                if stale_server?(existing_object) or newer_object?(existing_object, object) do
                   put_object(hkey, Object.Wire.encode!(object))
                 else
                   if force_refresh and same_object_version?(existing_object, object) do
@@ -531,12 +593,20 @@ defmodule Model.KademliaSql do
   end
 
   def scan() do
-    query!("SELECT key, object FROM p2p_objects WHERE stored_at > ?1", [
-      stale_silence_deadline()
-    ])
+    cutoff = stale_silence_deadline()
+    max_future = max_future_server_time_seconds()
+
+    query!("SELECT key, object FROM p2p_objects WHERE stored_at > ?1", [cutoff])
     |> Enum.reduce([], fn [key, object_blob], acc ->
-      obj = Object.decode!(BertInt.decode!(object_blob))
-      if stale_server?(obj), do: acc, else: [{key, obj} | acc]
+      encoded = BertInt.decode!(object_blob)
+
+      case safe_decode(encoded) do
+        {:ok, obj} ->
+          if stale_server?(obj, cutoff, max_future), do: acc, else: [{key, obj} | acc]
+
+        :error ->
+          acc
+      end
     end)
     |> Enum.reverse()
   end
@@ -563,16 +633,49 @@ defmodule Model.KademliaSql do
 
   def objects_page(after_key \\ nil, limit \\ 100)
       when is_integer(limit) and limit > 0 do
-    query!(
-      """
-      SELECT key, object FROM p2p_objects
-      WHERE stored_at > ?1 AND (?2 IS NULL OR key > ?2)
-      ORDER BY key ASC
-      LIMIT ?3
-      """,
-      [stale_silence_deadline(), after_key, limit]
-    )
-    |> decode_object_rows()
+    cutoff = stale_silence_deadline()
+    max_future = max_future_server_time_seconds()
+    collect_objects_page(after_key, limit, cutoff, max_future, [])
+  end
+
+  defp collect_objects_page(_after_key, remaining, _cutoff, _max_future, acc)
+       when remaining <= 0 do
+    Enum.reverse(acc)
+  end
+
+  defp collect_objects_page(after_key, remaining, cutoff, max_future, acc) do
+    rows =
+      query!(
+        """
+        SELECT key, object FROM p2p_objects
+        WHERE stored_at > ?1 AND (?2 IS NULL OR key > ?2)
+        ORDER BY key ASC
+        LIMIT ?3
+        """,
+        [cutoff, after_key, remaining]
+      )
+
+    if rows == [] do
+      Enum.reverse(acc)
+    else
+      {new_acc, kept_count} =
+        Enum.reduce(rows, {acc, 0}, fn [key, object_blob], {inner_acc, count} ->
+          encoded = BertInt.decode!(object_blob)
+
+          if stale_server?(encoded, cutoff, max_future) do
+            {inner_acc, count}
+          else
+            {[{key, encoded} | inner_acc], count + 1}
+          end
+        end)
+
+      if length(rows) < remaining do
+        Enum.reverse(new_acc)
+      else
+        [last_key, _] = List.last(rows)
+        collect_objects_page(last_key, remaining - kept_count, cutoff, max_future, new_acc)
+      end
+    end
   end
 
   defp decode_object_rows(rows) do
@@ -615,19 +718,46 @@ defmodule Model.KademliaSql do
 
   defp prune_stale_servers(cutoff) do
     self = KademliaRing.key(Diode.wallet())
+    max_future = max_future_server_time_seconds()
+    prune_stale_servers_chunk(self, nil, cutoff, max_future, 0)
+  end
 
-    stale_keys =
-      query!("SELECT key, object FROM p2p_objects WHERE key != ?1", [self])
-      |> Enum.reduce([], fn [key, object_blob], acc ->
-        encoded = BertInt.decode!(object_blob)
-        if stale_server?(encoded, cutoff), do: [key | acc], else: acc
-      end)
+  defp prune_stale_servers_chunk(self, after_key, cutoff, max_future, acc) do
+    rows =
+      query!(
+        """
+        SELECT key, object, stored_at FROM p2p_objects
+        WHERE key != ?1 AND (?2 IS NULL OR key > ?2)
+        ORDER BY key ASC
+        LIMIT 100
+        """,
+        [self, after_key]
+      )
 
-    for key <- stale_keys do
-      query!("DELETE FROM p2p_objects WHERE key = ?1", [key])
+    case rows do
+      [] ->
+        acc
+
+      _ ->
+        stale_rows =
+          Enum.filter(rows, fn [_key, object_blob, _stored_at] ->
+            encoded = BertInt.decode!(object_blob)
+            stale_server?(encoded, cutoff, max_future)
+          end)
+
+        for [key, _object_blob, stored_at] <- stale_rows do
+          query!("DELETE FROM p2p_objects WHERE key = ?1 AND stored_at = ?2", [key, stored_at])
+        end
+
+        [last_key, _, _] = List.last(rows)
+        new_acc = acc + length(stale_rows)
+
+        if length(rows) < 100 do
+          new_acc
+        else
+          prune_stale_servers_chunk(self, last_key, cutoff, max_future, new_acc)
+        end
     end
-
-    length(stale_keys)
   end
 
   defp prune_stale_chunk(cutoff, acc) do

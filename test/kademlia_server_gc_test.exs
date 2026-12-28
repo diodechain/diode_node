@@ -293,6 +293,198 @@ defmodule KademliaServerGcTest do
 
     assert attempted == []
   end
+
+  test "F1: objects_page and anti-entropy advance past silenced Server rows within batch" do
+    self_w = Diode.wallet()
+    peer = Wallet.new()
+    stale_w = Wallet.new()
+    now = System.os_time(:second)
+
+    assert :ok = KademliaSql.sync_registry_nodes([Wallet.address!(peer)])
+    ring = [Node.new(self_w), Node.new(peer)]
+    :ets.insert(:kademlia_network, {:ring, ring})
+
+    # Insert 105 fresh rows (keys 1..105) plus 2 silenced 3d-old Server rows inside first 100
+    stale_srv1 =
+      signed_server(stale_w, 13_419_462, (now - 3 * @day) * 1_000_000_000, "stale1.test")
+
+    stale_srv2 =
+      signed_server(Wallet.new(), 13_419_462, (now - 3 * @day) * 1_000_000_000, "stale2.test")
+
+    KademliaSql.put_object(<<10::256>>, Object.encode!(stale_srv1))
+    KademliaSql.put_object(<<50::256>>, Object.encode!(stale_srv2))
+
+    for i <- 1..105, i not in [10, 50] do
+      val =
+        Object.Data.new(i, "ae", "v#{i}", Wallet.privkey!(Wallet.new()))
+        |> Object.encode!()
+
+      KademliaSql.put_object(<<i::256>>, val)
+    end
+
+    page1 = KademliaSql.objects_page(nil, 100)
+    assert length(page1) == 100
+    assert {<<102::256>>, _} = List.last(page1)
+    refute Enum.any?(page1, fn {k, _} -> k in [<<10::256>>, <<50::256>>] end)
+
+    page2 = KademliaSql.objects_page(<<102::256>>, 100)
+    assert Enum.map(page2, &elem(&1, 0)) == [<<103::256>>, <<104::256>>, <<105::256>>]
+
+    # Verify anti-entropy cursor advances past page 1 rather than resetting to nil
+    rpc_fun = fn nodes, _call -> Enum.map(nodes, fn _ -> ["ok"] end) end
+    online = %{Wallet.address!(peer) => self()}
+
+    {_attempted1, cursor1} =
+      KademliaLight.anti_entropy_with_rpc_test(rpc_fun, online, batch: 100, ring: ring)
+
+    assert cursor1 == <<102::256>>
+
+    {_attempted2, cursor2} =
+      KademliaLight.anti_entropy_with_rpc_test(rpc_fun, online,
+        cursor: cursor1,
+        batch: 100,
+        ring: ring
+      )
+
+    assert cursor2 == nil
+  end
+
+  test "F2: malformed extra, 6-tuple classic server, and corrupt binaries never crash" do
+    wallet = Wallet.new()
+
+    classic =
+      {:server, "classic.test", 1, 2, "1.0.0", "sig"}
+      |> Object.Server.sign(Wallet.privkey!(wallet))
+
+    nil_extra =
+      {:server, "nilextra.test", 1, 2, "1.0.0", nil, "sig"}
+      |> Object.Server.sign(Wallet.privkey!(wallet))
+
+    assert KademliaSql.server_time_ns(classic) == nil
+    assert KademliaSql.server_time_ns(nil_extra) == nil
+    refute KademliaSql.stale_server?(classic)
+    refute KademliaSql.stale_server?(nil_extra)
+
+    # Corrupt binary in DB or from peer must not crash
+    bad_key = <<250::256>>
+    KademliaSql.put_object(bad_key, <<1, 2, 3, 4, 5>>)
+    refute KademliaSql.stale_server?(<<1, 2, 3, 4, 5>>)
+    assert KademliaSql.object(bad_key) == <<1, 2, 3, 4, 5>>
+    assert is_list(KademliaSql.scan())
+    assert is_integer(KademliaSql.prune_stale_objects())
+
+    # Corrupt binary from stub peer is ignored cleanly by find_value_via_bootstrap_peers
+    b1 = Wallet.new()
+    b2 = Wallet.new()
+    good = signed_server(wallet, 16_796_699, System.os_time(:second) * 1_000_000_000, "good.test")
+    good_enc = Object.encode!(good)
+    {:ok, p_bad} = ServerGcStubPeer.start_link(<<9, 9, 9>>)
+    {:ok, p_good} = ServerGcStubPeer.start_link(good_enc)
+    ring = [Node.new(Diode.wallet())]
+    :ets.insert(:kademlia_network, {:ring, ring})
+
+    assert KademliaLight.find_value_via_bootstrap_peers(
+             Wallet.address!(wallet),
+             %{Wallet.address!(b1) => p_bad, Wallet.address!(b2) => p_good},
+             ring
+           ) == good_enc
+  end
+
+  test "F5: future-skewed signed time is rejected and cannot pin dead endpoints" do
+    wallet = Wallet.new()
+    now = System.os_time(:second)
+    future_srv = signed_server(wallet, 16_796_699, (now + 365 * @day) * 1_000_000_000, "fut.test")
+    now_srv = signed_server(wallet, 16_796_699, (now - 10) * 1_000_000_000, "now.test")
+    hkey = KademliaLight.hash(Object.key(future_srv))
+
+    assert KademliaSql.stale_server?(future_srv)
+    assert KademliaSql.maybe_update_object(hkey, future_srv, false) == nil
+    assert KademliaSql.newer_object?(future_srv, now_srv) == true
+    assert KademliaSql.newer_object?(now_srv, future_srv) == false
+
+    # Pre-existing future row is silenced and replaced by valid now_srv
+    KademliaSql.put_object(hkey, Object.encode!(future_srv))
+    assert KademliaSql.object(hkey) == nil
+    assert KademliaSql.maybe_update_object(hkey, now_srv, false) != nil
+    assert Object.Server.host(Object.decode!(KademliaSql.object(hkey))) == "now.test"
+  end
+
+  test "F6: fresh lower-block Server replaces stale higher-block Server and triggers repair" do
+    target = Wallet.new()
+    p_stale = Node.new(Wallet.new())
+    p_fresh = Node.new(Wallet.new())
+    now = System.os_time(:second)
+
+    stale_high =
+      signed_server(target, 200, (now - 3 * @day) * 1_000_000_000, "stale-high.test")
+
+    fresh_low = signed_server(target, 100, (now - 30) * 1_000_000_000, "fresh-low.test")
+    hkey = KademliaLight.hash(Wallet.address!(target))
+
+    # Store stale high-block server with fresh stored_at
+    KademliaSql.put_object(hkey, Object.encode!(stale_high))
+    assert KademliaSql.object(hkey) == nil
+
+    # Fresh lower-block server must replace it
+    assert KademliaSql.maybe_update_object(hkey, fresh_low, false) != nil
+    assert Object.Server.host(Object.decode!(KademliaSql.object(hkey))) == "fresh-low.test"
+
+    # Peer returning stale high-block server must be repaired with fresh lower-block server
+    assert :ok = KademliaSql.sync_registry_nodes([p_stale.address, p_fresh.address])
+    ring = [p_stale, p_fresh]
+    :ets.insert(:kademlia_network, {:ring, ring})
+    online = %{p_stale.address => self(), p_fresh.address => self()}
+    stale_enc = Object.encode!(stale_high)
+    fresh_enc = Object.encode!(fresh_low)
+    parent = self()
+
+    rpc_fun = fn nodes, call ->
+      case call do
+        [:find_value, _] ->
+          Enum.map(nodes, fn
+            %{address: a} when a == p_stale.address -> {:value, stale_enc}
+            %{address: a} when a == p_fresh.address -> {:value, fresh_enc}
+          end)
+
+        [:store, _k, ^fresh_enc] ->
+          send(parent, {:repaired, Enum.map(nodes, & &1.address)})
+          Enum.map(nodes, fn _ -> ["ok"] end)
+      end
+    end
+
+    assert KademliaLight.find_value_with_rpc(Wallet.address!(target), rpc_fun, online) ==
+             fresh_enc
+
+    assert_receive {:repaired, repaired}
+    assert p_stale.address in repaired
+    refute p_fresh.address in repaired
+  end
+
+  test "F7: self known_good stays true even if self server object is aged" do
+    now = System.os_time(:second)
+
+    self_old =
+      signed_server(Diode.wallet(), 16_796_699, (now - 10 * @day) * 1_000_000_000, "self.test")
+
+    assert :ok = KademliaSql.sync_registry_nodes([])
+    KademliaSql.put_object(KademliaRing.key(Diode.wallet()), Object.encode!(self_old))
+    KademliaSql.prune_stale_objects()
+    KademliaSql.refresh_known_good_all()
+    assert KademliaSql.get_node(Diode.address()).known_good == true
+  end
+
+  test "F4: prune_stale_servers uses chunked scan (>100 rows) and deletes only matching stored_at" do
+    now = System.os_time(:second)
+
+    for i <- 1..110 do
+      w = Wallet.new()
+      s = signed_server(w, 13_419_462, (now - 5 * @day) * 1_000_000_000, "z#{i}.test")
+      KademliaSql.put_object(KademliaLight.hash(Object.key(s)), Object.encode!(s))
+    end
+
+    assert KademliaSql.prune_stale_objects() == 110
+    assert KademliaSql.stale_size() == 0
+  end
 end
 
 defmodule ServerGcStubPeer do
