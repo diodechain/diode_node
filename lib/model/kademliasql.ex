@@ -763,9 +763,13 @@ defmodule Model.KademliaSql do
         deleted =
           Enum.reduce(stale_rows, 0, fn [key, object_blob], count ->
             # Guard against concurrent same-second refresh by matching the exact blob
-            query!("DELETE FROM p2p_objects WHERE key = ?1 AND object = ?2", [key, object_blob])
-            [[n]] = query!("SELECT changes()")
-            count + n
+            rows_deleted =
+              query!(
+                "DELETE FROM p2p_objects WHERE key = ?1 AND object = ?2 RETURNING 1",
+                [key, object_blob]
+              )
+
+            count + length(rows_deleted)
           end)
 
         [last_key, _] = List.last(rows)
