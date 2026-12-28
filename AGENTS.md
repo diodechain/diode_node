@@ -54,5 +54,6 @@ Run the narrowest test file that covers your change. Run `mix test` when touchin
 
 ## Further reading
 
+- [docs/release-process.md](docs/release-process.md) — tagging, Snapcraft, Docker tarball, and rolling seed deployment
 - [docs/testing.md](docs/testing.md) — test layout, commands, and examples
 - [TEST_EXECUTION_GUIDE.md](TEST_EXECUTION_GUIDE.md) — WireGuard and integration test setup
