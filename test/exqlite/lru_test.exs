@@ -57,6 +57,25 @@ defmodule Exqlite.LRUTest do
     assert Exqlite.LRU.get(name, key) == nil
   end
 
+  test "delete_if_different/3 deletes only mismatched entries without unnecessary writes", %{
+    name: name
+  } do
+    key = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa1", false]}
+    orphan = %{"result" => %{"hash" => "0x000002bf33"}}
+    canonical = %{"result" => %{"hash" => "0x0000081232"}}
+
+    Exqlite.LRU.set(name, key, orphan)
+    changes_before = total_changes(name)
+
+    Exqlite.LRU.delete_if_different(name, key, orphan)
+    assert total_changes(name) == changes_before
+    assert Exqlite.LRU.get(name, key) == orphan
+
+    Exqlite.LRU.delete_if_different(name, key, canonical)
+    assert total_changes(name) == changes_before + 1
+    assert Exqlite.LRU.get(name, key) == nil
+  end
+
   defp total_changes(name) do
     conn = :sys.get_state(name).conn
     {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, "SELECT total_changes()")

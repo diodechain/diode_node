@@ -89,8 +89,20 @@ defmodule Exqlite.LRU do
 
   def set(name \\ __MODULE__, key, value) do
     key = :erlang.term_to_binary(key)
-    query_prepared(name, :set, [key, :erlang.term_to_binary(value, [:compressed]), now()])
+
+    query_prepared(name, :set, [
+      key,
+      :erlang.term_to_binary(value, [:compressed, :deterministic]),
+      now()
+    ])
+
     value
+  end
+
+  def delete_if_different(name \\ __MODULE__, key, value) do
+    key = :erlang.term_to_binary(key)
+    value = :erlang.term_to_binary(value, [:compressed, :deterministic])
+    query_prepared(name, :delete_if_different, [key, value])
   end
 
   defp get_setting(name, key) do
@@ -197,7 +209,10 @@ defmodule Exqlite.LRU do
       ON CONFLICT(key) DO UPDATE SET
         value = excluded.value,
         lastAccess = excluded.lastAccess
-      WHERE value IS NOT excluded.value
+      WHERE value IS NOT excluded.value OR excluded.lastAccess - lastAccess > 3600
+      """,
+      delete_if_different: """
+      DELETE FROM cache WHERE key = ?1 AND value IS NOT ?2
       """,
       delete: """
       DELETE FROM cache WHERE key = ?1

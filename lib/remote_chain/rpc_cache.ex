@@ -497,50 +497,129 @@ defmodule RemoteChain.RPCCache do
   defp cache_peek(%CacheChain{} = cache, key), do: CacheChain.peek(cache, key)
   defp cache_peek(cache, key), do: Cache.get(cache, key)
 
+  defp cache_put_hot(%CacheChain{} = cache, key, value),
+    do: CacheChain.put_async_invalidate(cache, key, value)
+
+  defp cache_put_hot(cache, key, value), do: Cache.put(cache, key, value)
+
   @doc false
-  def invalidate_mismatched_parent(cache, chain, block_number, parent_hash)
+  def invalidate_mismatched_parent(cache, chain, block_number, parent_hash, opts \\ [])
+
+  def invalidate_mismatched_parent(cache, chain, block_number, parent_hash, opts)
       when is_integer(block_number) and block_number > 1 and is_binary(parent_hash) do
     chain = normalize_chain(chain)
     parent_block_number = block_number - 1
     method = "eth_getBlockByNumber"
+    async_backing? = Keyword.get(opts, :async_backing, false)
 
     Enum.reduce([false, true], cache, fn with_tx, acc ->
       params = normalize_args(chain, method, [parent_block_number, with_tx])
       key = cache_key(chain, method, params)
 
-      case cache_peek(acc, key) do
-        %{"result" => %{"hash" => block_hash}} when block_hash != parent_hash ->
-          Logger.warning(
-            "Parent block cache mismatch for block #{parent_block_number} (with_tx=#{with_tx}): #{parent_hash} != #{block_hash}"
-          )
+      case acc do
+        %CacheChain{} = cc when async_backing? ->
+          case RemoteChain.Cache.get(cc.a, key) do
+            %{"result" => %{"hash" => block_hash}} when block_hash != parent_hash ->
+              Logger.warning(
+                "Parent block cache mismatch for block #{parent_block_number} (with_tx=#{with_tx}): #{parent_hash} != #{block_hash}"
+              )
 
-          Cache.delete(acc, key)
+              %CacheChain{cc | a: RemoteChain.Cache.delete(cc.a, key)}
+              |> tap(fn _ ->
+                spawn(fn ->
+                  delete_mismatched_backing(cc, key, parent_hash, parent_block_number, with_tx)
+                end)
+              end)
+
+            nil ->
+              spawn(fn ->
+                delete_mismatched_backing(cc, key, parent_hash, parent_block_number, with_tx)
+              end)
+
+              cc
+
+            _ ->
+              cc
+          end
 
         _ ->
-          acc
+          case cache_peek(acc, key) do
+            %{"result" => %{"hash" => block_hash}} when block_hash != parent_hash ->
+              Logger.warning(
+                "Parent block cache mismatch for block #{parent_block_number} (with_tx=#{with_tx}): #{parent_hash} != #{block_hash}"
+              )
+
+              Cache.delete(acc, key)
+
+            _ ->
+              acc
+          end
       end
     end)
   end
 
-  def invalidate_mismatched_parent(cache, _chain, _block_number, _parent_hash), do: cache
+  def invalidate_mismatched_parent(cache, _chain, _block_number, _parent_hash, _opts), do: cache
+
+  defp delete_mismatched_backing(
+         %CacheChain{} = cc,
+         key,
+         parent_hash,
+         parent_block_number,
+         with_tx
+       ) do
+    try do
+      LocalLock.run({CacheChain, key}, fn ->
+        case RemoteChain.Cache.get(cc.a, key) do
+          %{"result" => %{"hash" => block_hash}} when block_hash != parent_hash ->
+            Logger.warning(
+              "Parent block cache mismatch for block #{parent_block_number} (with_tx=#{with_tx}): #{parent_hash} != #{block_hash}"
+            )
+
+            RemoteChain.Cache.delete(cc.a, key)
+
+          _ ->
+            :ok
+        end
+
+        case RemoteChain.Cache.get(cc.b, key) do
+          %{"result" => %{"hash" => block_hash}} when block_hash != parent_hash ->
+            Logger.warning(
+              "Parent block cache mismatch in backing tier for block #{parent_block_number} (with_tx=#{with_tx}): #{parent_hash} != #{block_hash}"
+            )
+
+            RemoteChain.Cache.delete(cc.b, key)
+
+          _ ->
+            :ok
+        end
+      end)
+    catch
+      :exit, {:noproc, _} -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, {:shutdown, _} -> :ok
+    end
+  end
+
+  defp maybe_invalidate_mismatched_parent(cache, chain, method, ret, opts \\ [])
 
   defp maybe_invalidate_mismatched_parent(
          cache,
          chain,
          "eth_getBlockByNumber",
-         %{"result" => %{"parentHash" => parent_hash, "number" => block_number}}
+         %{"result" => %{"parentHash" => parent_hash, "number" => block_number}},
+         opts
        )
        when is_binary(parent_hash) and is_binary(block_number) do
     case parse_pinned_block(block_number) do
       num when is_integer(num) and num > 1 ->
-        invalidate_mismatched_parent(cache, chain, num, parent_hash)
+        invalidate_mismatched_parent(cache, chain, num, parent_hash, opts)
 
       _ ->
         cache
     end
   end
 
-  defp maybe_invalidate_mismatched_parent(cache, _chain, _method, _ret), do: cache
+  defp maybe_invalidate_mismatched_parent(cache, _chain, _method, _ret, _opts), do: cache
 
   def maybe_validate_parent_block_cache(
         ret = %{"result" => %{"parentHash" => parent_hash, "number" => block_number}},
@@ -701,8 +780,13 @@ defmodule RemoteChain.RPCCache do
             {:reply, ret} ->
               state =
                 if should_cache_method(method, params) and should_cache_result(ret) do
-                  cache = Cache.put(cache, cache_key(chain, method, params), ret)
-                  cache = maybe_invalidate_mismatched_parent(cache, chain, method, ret)
+                  cache = cache_put_hot(cache, cache_key(chain, method, params), ret)
+
+                  cache =
+                    maybe_invalidate_mismatched_parent(cache, chain, method, ret,
+                      async_backing: true
+                    )
+
                   %RPCCache{state | cache: cache}
                 else
                   Logger.info(
@@ -767,7 +851,7 @@ defmodule RemoteChain.RPCCache do
     valid? =
       Enum.all?(fields, fn field ->
         match?("0x" <> _, header[field])
-      end) and Base16.decode_int(header["number"]) == block_number
+      end) and parse_pinned_block(header["number"]) == block_number
 
     if valid? do
       block =
@@ -776,13 +860,15 @@ defmodule RemoteChain.RPCCache do
         |> Map.put_new("uncles", [])
 
       cache =
-        Cache.put(
+        cache_put_hot(
           cache,
           cache_key(chain, "eth_getBlockByNumber", [normalize_block(chain, block_number), false]),
           %{"result" => block}
         )
 
-      invalidate_mismatched_parent(cache, chain, block_number, header["parentHash"])
+      invalidate_mismatched_parent(cache, chain, block_number, header["parentHash"],
+        async_backing: true
+      )
     else
       cache
     end
