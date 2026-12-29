@@ -192,7 +192,7 @@ defmodule Exqlite.LRU do
       SELECT value FROM cache WHERE key = ?1
       """,
       set: """
-      INSERT OR IGNORE INTO cache
+      INSERT OR REPLACE INTO cache
       (key, value, lastAccess) VALUES (?1, ?2, ?3)
       """,
       delete: """

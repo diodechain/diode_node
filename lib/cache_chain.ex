@@ -6,7 +6,17 @@ defmodule CacheChain do
   end
 
   def put(%CacheChain{} = cache, key, value) do
-    %CacheChain{cache | a: RemoteChain.Cache.put(cache.a, key, value)}
+    existing = RemoteChain.Cache.get(cache.a, key)
+    a = RemoteChain.Cache.put(cache.a, key, value)
+
+    b =
+      if existing != nil and existing != value do
+        RemoteChain.Cache.delete(cache.b, key)
+      else
+        cache.b
+      end
+
+    %CacheChain{cache | a: a, b: b}
   end
 
   def get(cache, key) do
