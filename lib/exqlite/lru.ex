@@ -192,8 +192,12 @@ defmodule Exqlite.LRU do
       SELECT value FROM cache WHERE key = ?1
       """,
       set: """
-      INSERT OR REPLACE INTO cache
-      (key, value, lastAccess) VALUES (?1, ?2, ?3)
+      INSERT INTO cache (key, value, lastAccess)
+      VALUES (?1, ?2, ?3)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        lastAccess = excluded.lastAccess
+      WHERE value IS NOT excluded.value
       """,
       delete: """
       DELETE FROM cache WHERE key = ?1

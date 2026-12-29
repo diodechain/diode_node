@@ -61,4 +61,68 @@ defmodule CacheChainTest do
     BinaryLRU.flush(mem)
     assert CacheChain.get(cc, key) == value
   end
+
+  test "put/3 invalidates stale entry in backing tier even when primary tier is cold",
+       %{cc: cc, mem: mem} do
+    key = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa2", false]}
+    orphan = %{"result" => %{"hash" => "0x000002bf33"}}
+    canonical = %{"result" => %{"hash" => "0x0000081232"}}
+
+    # Seed stale value only in backing tier (e.g. after BinaryLRU flush/restart).
+    Exqlite.LRU.set(Exqlite.LRU, key, orphan)
+    BinaryLRU.flush(mem)
+    assert BinaryLRU.get(BinaryLRU.handle(mem), key) == nil
+
+    CacheChain.put(cc, key, canonical)
+    assert Exqlite.LRU.get(Exqlite.LRU, key) == nil
+
+    BinaryLRU.flush(mem)
+    assert CacheChain.get(cc, key) == nil
+  end
+
+  test "peek/2 reads both tiers without promoting into primary or backing tier",
+       %{cc: cc, mem: mem} do
+    key_a = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa3", false]}
+    val_a = %{"result" => %{"hash" => "0x0000aaaa"}}
+    key_b = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa4", false]}
+    val_b = %{"result" => %{"hash" => "0x0000bbbb"}}
+
+    # Entry only in primary tier must not be promoted to SQLite by peek/2.
+    CacheChain.put(cc, key_a, val_a)
+    assert CacheChain.peek(cc, key_a) == val_a
+    assert Exqlite.LRU.get(Exqlite.LRU, key_a) == nil
+
+    # Entry only in backing tier must not be promoted to memory by peek/2.
+    Exqlite.LRU.set(Exqlite.LRU, key_b, val_b)
+    assert CacheChain.peek(cc, key_b) == val_b
+    assert BinaryLRU.get(BinaryLRU.handle(mem), key_b) == nil
+  end
+
+  test "concurrent get/2 and delete/2 serialize per key via LocalLock so delete cannot resurrect stale value",
+       %{cc: cc, mem: mem} do
+    key = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa5", false]}
+    orphan = %{"result" => %{"hash" => "0x000002bf33"}}
+
+    # Seed orphan in both tiers, then race get/2 promotion against delete/2 many times.
+    for _ <- 1..100 do
+      Exqlite.LRU.set(Exqlite.LRU, key, orphan)
+      BinaryLRU.flush(mem)
+
+      reader = Task.async(fn -> CacheChain.get(cc, key) end)
+      deleter = Task.async(fn -> CacheChain.delete(cc, key) end)
+
+      Task.await(reader)
+      Task.await(deleter)
+
+      # Wait until both finish: either delete ran second (both tiers nil), or get ran
+      # second and read nil from both tiers. In neither case can orphan survive.
+      if CacheChain.peek(cc, key) != nil do
+        # Reader could only have finished before deleter if deleter ran after, so a non-nil
+        # entry here means a TOCTOU resurrection happened.
+        flunk(
+          "orphan survived concurrent get/2 and delete/2: #{inspect(CacheChain.peek(cc, key))}"
+        )
+      end
+    end
+  end
 end

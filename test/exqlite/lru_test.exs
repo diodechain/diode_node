@@ -29,6 +29,23 @@ defmodule Exqlite.LRUTest do
     assert Exqlite.LRU.get(name, key) == canonical
   end
 
+  test "set/3 is a no-op when the stored value is unchanged", %{name: name} do
+    key = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cf9f", false]}
+    value = %{"result" => %{"hash" => "0x0000081232"}}
+
+    assert Exqlite.LRU.set(name, key, value) == value
+    changes_before = total_changes(name)
+
+    assert Exqlite.LRU.set(name, key, value) == value
+    assert total_changes(name) == changes_before
+    assert Exqlite.LRU.get(name, key) == value
+
+    updated = %{"result" => %{"hash" => "0x0000126737"}}
+    assert Exqlite.LRU.set(name, key, updated) == updated
+    assert total_changes(name) == changes_before + 1
+    assert Exqlite.LRU.get(name, key) == updated
+  end
+
   test "delete/2 removes an existing key", %{name: name} do
     key = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa0", false]}
     value = %{"result" => %{"hash" => "0x00001196cf"}}
@@ -38,5 +55,14 @@ defmodule Exqlite.LRUTest do
 
     Exqlite.LRU.delete(name, key)
     assert Exqlite.LRU.get(name, key) == nil
+  end
+
+  defp total_changes(name) do
+    conn = :sys.get_state(name).conn
+    {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, "SELECT total_changes()")
+    {:row, [count]} = Exqlite.Sqlite3.step(conn, stmt)
+    :done = Exqlite.Sqlite3.step(conn, stmt)
+    :ok = Exqlite.Sqlite3.release(conn, stmt)
+    count
   end
 end
