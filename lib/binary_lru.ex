@@ -44,8 +44,18 @@ defmodule BinaryLRU do
     value
   end
 
+  def put_if_absent(%Handle{} = handle, key, value) when is_binary(value) do
+    do_put_if_absent(handle, key, <<0>> <> value)
+    value
+  end
+
+  def put_if_absent(%Handle{} = handle, key, value) do
+    do_put_if_absent(handle, key, <<1>> <> :erlang.term_to_binary(value))
+    value
+  end
+
   def delete(%Handle{pid: pid}, key) do
-    GenServer.cast(pid, {:delete, hash_key(key)})
+    GenServerDbg.call(pid, {:delete, hash_key(key)})
   end
 
   def fetch(%Handle{} = lru, key, fun) do
@@ -120,6 +130,48 @@ defmodule BinaryLRU do
     {:reply, :ok, reinit(state)}
   end
 
+  def handle_call({:delete, hashed_key}, _from, state) do
+    {:reply, :ok, do_delete(hashed_key, state)}
+  end
+
+  def handle_call(
+        {:replace, hashed_key, seq, data},
+        _from,
+        state = %BinaryLRU{current_size: current_size, key_queue: key_queue, ets_table: ets_table}
+      ) do
+    case :ets.lookup(ets_table, hashed_key) do
+      [{^hashed_key, _old_seq, old_data, true}] when old_data == data ->
+        {:reply, :ok, state}
+
+      [{^hashed_key, old_seq, _old_data, _accounted?}] when old_seq > seq ->
+        {:reply, :ok, state}
+
+      [{^hashed_key, _old_seq, old_data, true}] ->
+        size = byte_size(data)
+        :ets.insert(ets_table, {hashed_key, seq, data, true})
+        current_size = current_size - byte_size(old_data) + size
+        key_queue = :queue.in({hashed_key, seq, size}, key_queue)
+
+        state =
+          %BinaryLRU{state | current_size: current_size, key_queue: key_queue}
+          |> reduce()
+
+        {:reply, :ok, state}
+
+      _missing_or_unaccounted ->
+        size = byte_size(data)
+        :ets.insert(ets_table, {hashed_key, seq, data, true})
+        current_size = current_size + size
+        key_queue = :queue.in({hashed_key, seq, size}, key_queue)
+
+        state =
+          %BinaryLRU{state | current_size: current_size, key_queue: key_queue}
+          |> reduce()
+
+        {:reply, :ok, state}
+    end
+  end
+
   @impl GenServer
   def handle_cast(
         {:put, hashed_key, seq, size},
@@ -142,18 +194,22 @@ defmodule BinaryLRU do
     end
   end
 
-  def handle_cast(
-        {:delete, hashed_key},
-        state = %BinaryLRU{current_size: current_size, ets_table: ets_table}
-      ) do
+  def handle_cast({:delete, hashed_key}, state) do
+    {:noreply, do_delete(hashed_key, state)}
+  end
+
+  defp do_delete(
+         hashed_key,
+         state = %BinaryLRU{current_size: current_size, ets_table: ets_table}
+       ) do
     case :ets.lookup(ets_table, hashed_key) do
       [{^hashed_key, _seq, data, accounted?}] ->
         :ets.delete(ets_table, hashed_key)
         new_size = if accounted?, do: current_size - byte_size(data), else: current_size
-        {:noreply, %BinaryLRU{state | current_size: new_size}}
+        %BinaryLRU{state | current_size: new_size}
 
       _other ->
-        {:noreply, state}
+        state
     end
   end
 
@@ -191,6 +247,20 @@ defmodule BinaryLRU do
   defp hash_key(key), do: :crypto.hash(:sha256, :erlang.term_to_binary(key))
 
   defp do_put(%Handle{pid: pid, ets_table: ets_table}, key, value) do
+    hashed_key = hash_key(key)
+    seq = :erlang.unique_integer([:monotonic])
+    data = :zlib.zip(value)
+
+    case :ets.insert_new(ets_table, {hashed_key, seq, data, false}) do
+      true ->
+        GenServer.cast(pid, {:put, hashed_key, seq, byte_size(data)})
+
+      false ->
+        GenServerDbg.call(pid, {:replace, hashed_key, seq, data})
+    end
+  end
+
+  defp do_put_if_absent(%Handle{pid: pid, ets_table: ets_table}, key, value) do
     hashed_key = hash_key(key)
     seq = :erlang.unique_integer([:monotonic])
     data = :zlib.zip(value)

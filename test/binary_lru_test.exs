@@ -68,7 +68,7 @@ defmodule BinaryLRUTest do
     BinaryLRU.insert(lru, "a", "avalue2")
 
     assert BinaryLRU.size(lru) == 3
-    assert BinaryLRU.get(lru, "a") == "avalue"
+    assert BinaryLRU.get(lru, "a") == "avalue2"
     assert BinaryLRU.get(lru, "b") == "bvalue"
     assert BinaryLRU.get(lru, "c") == "cvalue"
 
@@ -76,9 +76,65 @@ defmodule BinaryLRUTest do
     assert BinaryLRU.size(lru) == 2
     assert BinaryLRU.get(lru, "a") == nil
 
-    BinaryLRU.insert(lru, "a", "avalue2")
+    BinaryLRU.insert(lru, "a", "avalue3")
     assert BinaryLRU.size(lru) == 3
-    assert BinaryLRU.get(lru, "a") == "avalue2"
+    assert BinaryLRU.get(lru, "a") == "avalue3"
+  end
+
+  test "overwrite updates memory_size accurately and skips stale queue entries on eviction" do
+    a_small = "a1"
+    a_large = "a_much_longer_value_1234567890"
+    b_val = "bval"
+    c_val = "cval"
+
+    a_small_size = byte_size(:zlib.zip(<<0, a_small::binary>>))
+    a_large_size = byte_size(:zlib.zip(<<0, a_large::binary>>))
+    b_size = byte_size(:zlib.zip(<<0, b_val::binary>>))
+    c_size = byte_size(:zlib.zip(<<0, c_val::binary>>))
+
+    lru = BinaryLRU.new(:test_overwrite_accounting, a_large_size + b_size)
+
+    BinaryLRU.insert(lru, "a", a_small)
+    BinaryLRU.insert(lru, "b", b_val)
+    assert BinaryLRU.memory_size(lru) == a_small_size + b_size
+
+    # Overwriting with larger value updates size without leaking old size.
+    BinaryLRU.insert(lru, "a", a_large)
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == a_large_size + b_size
+    assert BinaryLRU.get(lru, "a") == a_large
+
+    # Overwriting with identical value is a no-op for memory_size and size.
+    BinaryLRU.insert(lru, "a", a_large)
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == a_large_size + b_size
+
+    # Overwriting with smaller value decreases memory_size accurately.
+    BinaryLRU.insert(lru, "a", a_small)
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == a_small_size + b_size
+    assert BinaryLRU.get(lru, "a") == a_small
+
+    # Grow back to max, then insert "c"; stale queue entries for "a" must not
+    # evict the newest "a" or double-subtract its size.
+    BinaryLRU.insert(lru, "a", a_large)
+    assert BinaryLRU.memory_size(lru) == a_large_size + b_size
+
+    BinaryLRU.insert(lru, "c", c_val)
+    assert BinaryLRU.size(lru) == 2
+    assert BinaryLRU.memory_size(lru) == a_large_size + c_size
+    assert BinaryLRU.get(lru, "b") == nil
+    assert BinaryLRU.get(lru, "a") == a_large
+    assert BinaryLRU.get(lru, "c") == c_val
+  end
+
+  test "delete/2 removes the key synchronously" do
+    lru = BinaryLRU.new(:test_sync_delete, 1_000)
+    BinaryLRU.insert(lru, "k", "v")
+    assert BinaryLRU.get(lru, "k") == "v"
+
+    BinaryLRU.delete(lru, "k")
+    assert BinaryLRU.get(lru, "k") == nil
   end
 
   test "huge keys keep GenServer process memory bounded" do
@@ -220,5 +276,15 @@ defmodule BinaryLRUTest do
     BinaryLRU.insert(lru, "after", "after")
     assert BinaryLRU.size(lru) == 1
     assert BinaryLRU.memory_size(lru) == after_size
+  end
+
+  test "put_if_absent/3 inserts on miss and does not overwrite existing key" do
+    lru = BinaryLRU.new(:test_put_if_absent, 1_000)
+
+    assert BinaryLRU.put_if_absent(lru, "k", "first") == "first"
+    assert BinaryLRU.get(lru, "k") == "first"
+
+    assert BinaryLRU.put_if_absent(lru, "k", "second") == "second"
+    assert BinaryLRU.get(lru, "k") == "first"
   end
 end

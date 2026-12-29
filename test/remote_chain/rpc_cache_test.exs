@@ -422,4 +422,312 @@ defmodule RemoteChain.RPCCacheTest do
       end
     end
   end
+
+  describe "reorg cache invalidation" do
+    @hash_38 "0x00000cd11cf32e6632ab0e86d051575c9df5f1fa19ce616cf4406dd23b37e07d"
+    @hash_39_orphan "0x000002bf3399ceea91b3e2ee66e325faef56c77b65c66d7e500c5cd1a36596fd"
+    @hash_39_canon "0x0000081232f2ee449fd18d6aba50f119b7ac9babd3c71c801ddf3c11c0be484c"
+    @hash_40_orphan "0x00001196cfb691a9c3fe044e3372d3f33db9e75e01c183b5e814ec95b75562c1"
+    @hash_40_canon "0x000012673778ceaf2516f6495fa74155d71bc3ab949f58960a9e8d902466ac1f"
+    @hash_41_canon "0x0000003105f45881c60059e2e49867888b52bbb31e07d4e48ed642bf431901b7"
+
+    defp diode_hex(number), do: "0x" <> (Integer.to_string(number, 16) |> String.downcase())
+
+    defp diode_header(number, hash, parent_hash) do
+      %{
+        "hash" => hash,
+        "nonce" => "0x0000000000000000",
+        "miner" => "0x2222222222222222222222222222222222222222",
+        "minerSignature" => "0xabc",
+        "number" => diode_hex(number),
+        "parentHash" => parent_hash,
+        "stateRoot" => "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "timestamp" => "0x66b3d350",
+        "transactionsRoot" => "0x5555555555555555555555555555555555555555555555555555555555555555"
+      }
+    end
+
+    defp peek_cache(%CacheChain{} = c, key), do: CacheChain.peek(c, key)
+    defp peek_cache(c, key), do: RemoteChain.Cache.get(c, key)
+
+    defp wait_until(fun, timeout_ms \\ 1_000) do
+      deadline = System.monotonic_time(:millisecond) + timeout_ms
+      do_wait_until(fun, deadline)
+    end
+
+    defp do_wait_until(fun, deadline) do
+      if fun.() do
+        true
+      else
+        if System.monotonic_time(:millisecond) >= deadline do
+          false
+        else
+          Process.sleep(10)
+          do_wait_until(fun, deadline)
+        end
+      end
+    end
+
+    defp diode_block_key(number) do
+      RemoteChain.RPCCache.cache_key(
+        Chains.Diode,
+        "eth_getBlockByNumber",
+        [diode_hex(number), false]
+      )
+    end
+
+    setup do
+      dir =
+        Path.join(System.tmp_dir!(), "rpc_cache_reorg_test_#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(dir)
+      db_path = Path.join(dir, "lru.sq3")
+
+      # Register directory cleanup before starting Exqlite.LRU so LIFO on_exit stops SQLite first.
+      on_exit(fn ->
+        Debouncer.cancel_all()
+        Debouncer.sync()
+        File.rm_rf!(dir)
+      end)
+
+      if Process.whereis(Exqlite.LRU) == nil do
+        start_supervised!({Exqlite.LRU, file_path: db_path})
+      end
+
+      {cache, cache_pid} =
+        case RemoteChain.RPCCache.whereis(Chains.Diode) do
+          nil ->
+            mem_name = :"rpc_cache_reorg_mem_#{System.unique_integer([:positive])}"
+            start_supervised!({BinaryLRU, [name: mem_name, max_memory_size: 1_000_000]})
+            cc = CacheChain.new(BinaryLRU.handle(mem_name), %Exqlite.LRU{})
+
+            {:ok, pid} =
+              GenServer.start_link(RemoteChain.RPCCache, {Chains.Diode, cc},
+                name: {:global, {RemoteChain.RPCCache, Chains.Diode}}
+              )
+
+            on_exit(fn ->
+              if Process.alive?(pid), do: GenServer.stop(pid)
+            end)
+
+            {cc, pid}
+
+          pid ->
+            existing_cache = GenServer.call(pid, :cache)
+
+            on_exit(fn ->
+              for num <- [12_046_239, 12_046_240, 12_046_241], with_tx <- [false, true] do
+                key =
+                  RemoteChain.RPCCache.cache_key(
+                    Chains.Diode,
+                    "eth_getBlockByNumber",
+                    [diode_hex(num), with_tx]
+                  )
+
+                RemoteChain.Cache.delete(existing_cache, key)
+              end
+            end)
+
+            {existing_cache, pid}
+        end
+
+      {:ok, cache: cache, cache_pid: cache_pid}
+    end
+
+    test "2-block reorg evicts stale parent immediately instead of waiting for 5m debouncer", %{
+      cache: cache
+    } do
+      # Prime 12046239 (orphan) and 12046240 (orphan pointing at 39 orphan).
+      b39_orphan = %{"result" => diode_header(12_046_239, @hash_39_orphan, @hash_38)}
+      b40_orphan = %{"result" => diode_header(12_046_240, @hash_40_orphan, @hash_39_orphan)}
+      b40_canon = %{"result" => diode_header(12_046_240, @hash_40_canon, @hash_39_canon)}
+      h41_canon = diode_header(12_046_241, @hash_41_canon, @hash_40_canon)
+
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_239), b39_orphan)
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_240), b40_orphan)
+
+      # Reading 12046240 (orphan) arms the 5-minute debouncer for parent 12046239 with orphan hash.
+      RemoteChain.RPCCache.maybe_validate_parent_block_cache(
+        b40_orphan,
+        "eth_getBlockByNumber",
+        Chains.Diode
+      )
+
+      debounce_key =
+        {RemoteChain.RPCCache, :validate_parent_block_cache, 12_046_239, @hash_39_orphan,
+         Chains.Diode}
+
+      Debouncer.await(debounce_key)
+      assert RemoteChain.Cache.get(cache, diode_block_key(12_046_239)) == b39_orphan
+
+      # Second call within the 5m window must NOT queue a trailing-edge replay (immediate2).
+      RemoteChain.RPCCache.maybe_validate_parent_block_cache(
+        b40_orphan,
+        "eth_getBlockByNumber",
+        Chains.Diode
+      )
+
+      Debouncer.sync()
+      assert {_calltime, nil, _timeout} = :sys.get_state(Debouncer).events[debounce_key]
+
+      # 12046241 arrives via newHeads pointing to canonical 12046240: stale 12046240 must be evicted.
+      RemoteChain.RPCCache.inject_block_header(cache, Chains.Diode, 12_046_241, h41_canon)
+      assert peek_cache(cache, diode_block_key(12_046_240)) == nil
+
+      # Canonical 12046240 is read, pointing to canonical 12046239: stale 12046239 MUST be evicted
+      # immediately and NOT suppressed by the debouncer armed for @hash_39_orphan.
+      RemoteChain.RPCCache.maybe_validate_parent_block_cache(
+        b40_canon,
+        "eth_getBlockByNumber",
+        Chains.Diode
+      )
+
+      Debouncer.await(
+        {RemoteChain.RPCCache, :validate_parent_block_cache, 12_046_239, @hash_39_canon,
+         Chains.Diode}
+      )
+
+      assert peek_cache(cache, diode_block_key(12_046_239)) == nil
+    end
+
+    test "inject_block_header checks parent without promoting into Exqlite.LRU", %{
+      cache: cache
+    } do
+      b39_canon = %{"result" => diode_header(12_046_239, @hash_39_canon, @hash_38)}
+      h40_canon = diode_header(12_046_240, @hash_40_canon, @hash_39_canon)
+
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_239), b39_canon)
+      assert Exqlite.LRU.get(Exqlite.LRU, diode_block_key(12_046_239)) == nil
+
+      RemoteChain.RPCCache.inject_block_header(cache, Chains.Diode, 12_046_240, h40_canon)
+      assert Exqlite.LRU.get(Exqlite.LRU, diode_block_key(12_046_239)) == nil
+      assert Exqlite.LRU.get(Exqlite.LRU, diode_block_key(12_046_240)) == nil
+    end
+
+    test "invalidate_mismatched_parent evicts both with_transactions false and true entries", %{
+      cache: cache
+    } do
+      b39_orphan = %{"result" => diode_header(12_046_239, @hash_39_orphan, @hash_38)}
+
+      key_false = diode_block_key(12_046_239)
+
+      key_true =
+        RemoteChain.RPCCache.cache_key(
+          Chains.Diode,
+          "eth_getBlockByNumber",
+          [diode_hex(12_046_239), true]
+        )
+
+      RemoteChain.Cache.put(cache, key_false, b39_orphan)
+      RemoteChain.Cache.put(cache, key_true, b39_orphan)
+
+      RemoteChain.RPCCache.invalidate_mismatched_parent(
+        cache,
+        Chains.Diode,
+        12_046_240,
+        @hash_39_canon
+      )
+
+      assert peek_cache(cache, key_false) == nil
+      assert peek_cache(cache, key_true) == nil
+    end
+
+    test "invalidate_mismatched_parent async_backing evicts cold backing entries for both with_tx values",
+         %{cache: cache} do
+      b39_orphan = %{"result" => diode_header(12_046_239, @hash_39_orphan, @hash_38)}
+      key_false = diode_block_key(12_046_239)
+
+      key_true =
+        RemoteChain.RPCCache.cache_key(
+          Chains.Diode,
+          "eth_getBlockByNumber",
+          [diode_hex(12_046_239), true]
+        )
+
+      # Seed only the backing tier (simulating BinaryLRU eviction/cold memory tier).
+      Exqlite.LRU.set(Exqlite.LRU, key_false, b39_orphan)
+      Exqlite.LRU.set(Exqlite.LRU, key_true, b39_orphan)
+      RemoteChain.Cache.delete(cache.a, key_false)
+      RemoteChain.Cache.delete(cache.a, key_true)
+
+      RemoteChain.RPCCache.invalidate_mismatched_parent(
+        cache,
+        Chains.Diode,
+        12_046_240,
+        @hash_39_canon,
+        async_backing: true
+      )
+
+      assert wait_until(fn ->
+               Exqlite.LRU.get(Exqlite.LRU, key_false) == nil and
+                 Exqlite.LRU.get(Exqlite.LRU, key_true) == nil
+             end)
+    end
+
+    test "malformed block number in RPC reply does not crash RPCCache", %{
+      cache: cache,
+      cache_pid: cache_pid
+    } do
+      req_id = make_ref()
+      params = [diode_hex(12_046_240), false]
+      method = "eth_getBlockByNumber"
+      bad_reply = %{"result" => %{"number" => "0xnothex", "parentHash" => @hash_39_canon}}
+
+      :sys.replace_state(cache_pid, fn state ->
+        col = :gen_server.reqids_add(req_id, {method, params}, state.request_collection)
+        %{state | request_collection: col, request_rpc: %{{method, params} => {0, MapSet.new()}}}
+      end)
+
+      send(cache_pid, {[:alias | req_id], bad_reply})
+      _ = :sys.get_state(cache_pid)
+      assert Process.alive?(cache_pid)
+
+      assert RemoteChain.RPCCache.maybe_validate_parent_block_cache(
+               bad_reply,
+               "eth_getBlockByNumber",
+               Chains.Diode
+             ) == bad_reply
+
+      bad_header =
+        Map.put(diode_header(12_046_240, @hash_40_canon, @hash_39_canon), "number", "0xnothex")
+
+      assert RemoteChain.RPCCache.inject_block_header(cache, Chains.Diode, 12_046_240, bad_header) ==
+               cache
+    end
+
+    test "background refresh reply overwrites stale block and evicts mismatched parent", %{
+      cache: cache,
+      cache_pid: cache_pid
+    } do
+      b39_orphan = %{"result" => diode_header(12_046_239, @hash_39_orphan, @hash_38)}
+      b39_canon = %{"result" => diode_header(12_046_239, @hash_39_canon, @hash_38)}
+      b40_orphan = %{"result" => diode_header(12_046_240, @hash_40_orphan, @hash_39_orphan)}
+      b40_canon = %{"result" => diode_header(12_046_240, @hash_40_canon, @hash_39_canon)}
+
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_239), b39_orphan)
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_240), b40_orphan)
+
+      # Inject a synthetic pending refresh request into RPCCache for canonical 12046240.
+      req_id = make_ref()
+      params = [diode_hex(12_046_240), false]
+      method = "eth_getBlockByNumber"
+
+      :sys.replace_state(cache_pid, fn state ->
+        col = :gen_server.reqids_add(req_id, {method, params}, state.request_collection)
+        %{state | request_collection: col, request_rpc: %{{method, params} => {0, MapSet.new()}}}
+      end)
+
+      send(cache_pid, {[:alias | req_id], b40_canon})
+      _ = :sys.get_state(cache_pid)
+
+      # Both 12046240 is updated to canonical AND stale parent 12046239 is evicted.
+      assert peek_cache(cache, diode_block_key(12_046_240)) == b40_canon
+      assert peek_cache(cache, diode_block_key(12_046_239)) == nil
+
+      # Direct overwrite of an already-cached block (e.g. refresh of 12046239) replaces the orphan.
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_239), b39_orphan)
+      RemoteChain.Cache.put(cache, diode_block_key(12_046_239), b39_canon)
+      assert peek_cache(cache, diode_block_key(12_046_239)) == b39_canon
+    end
+  end
 end

@@ -5,6 +5,7 @@ defmodule Exqlite.LRU do
   use GenServer
 
   defstruct conn: nil, statements: %{}, max_items: 1_000_000, file_path: nil
+  @max_pooled_statements 16
 
   def start_link(opts \\ []) do
     {file_path, _opts} = Keyword.pop!(opts, :file_path)
@@ -89,8 +90,20 @@ defmodule Exqlite.LRU do
 
   def set(name \\ __MODULE__, key, value) do
     key = :erlang.term_to_binary(key)
-    query_prepared(name, :set, [key, :erlang.term_to_binary(value, [:compressed]), now()])
+
+    query_prepared(name, :set, [
+      key,
+      :erlang.term_to_binary(value, [:compressed, :deterministic]),
+      now()
+    ])
+
     value
+  end
+
+  def delete_if_different(name \\ __MODULE__, key, value) do
+    key = :erlang.term_to_binary(key)
+    value = :erlang.term_to_binary(value, [:compressed, :deterministic])
+    query_prepared(name, :delete_if_different, [key, value])
   end
 
   defp get_setting(name, key) do
@@ -165,10 +178,15 @@ defmodule Exqlite.LRU do
   end
 
   def handle_cast({:release, method, stmt}, state) do
+    rest = Map.fetch!(state.statements, method)
+
     statements =
-      Map.update!(state.statements, method, fn
-        rest -> [stmt | rest]
-      end)
+      if length(rest) < @max_pooled_statements do
+        Map.put(state.statements, method, [stmt | rest])
+      else
+        _ = Exqlite.Sqlite3.release(state.conn, stmt)
+        state.statements
+      end
 
     {:noreply, %{state | statements: statements}}
   end
@@ -192,8 +210,15 @@ defmodule Exqlite.LRU do
       SELECT value FROM cache WHERE key = ?1
       """,
       set: """
-      INSERT OR IGNORE INTO cache
-      (key, value, lastAccess) VALUES (?1, ?2, ?3)
+      INSERT INTO cache (key, value, lastAccess)
+      VALUES (?1, ?2, ?3)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        lastAccess = excluded.lastAccess
+      WHERE value IS NOT excluded.value OR excluded.lastAccess - lastAccess > 3600
+      """,
+      delete_if_different: """
+      DELETE FROM cache WHERE key = ?1 AND value IS NOT ?2
       """,
       delete: """
       DELETE FROM cache WHERE key = ?1
