@@ -516,7 +516,7 @@ defmodule RemoteChain.RPCCacheTest do
             existing_cache = GenServer.call(pid, :cache)
 
             on_exit(fn ->
-              for num <- [12_046_239, 12_046_240], with_tx <- [false, true] do
+              for num <- [12_046_239, 12_046_240, 12_046_241], with_tx <- [false, true] do
                 key =
                   RemoteChain.RPCCache.cache_key(
                     Chains.Diode,

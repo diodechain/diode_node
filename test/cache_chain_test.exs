@@ -125,4 +125,49 @@ defmodule CacheChainTest do
       end
     end
   end
+
+  test "put_async_invalidate/3 updates primary immediately and invalidates stale backing asynchronously",
+       %{cc: cc, mem: mem} do
+    key_cold = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa6", false]}
+    key_stale = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa7", false]}
+    key_newer = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa8", false]}
+    orphan = %{"result" => %{"hash" => "0x000002bf33"}}
+    canonical = %{"result" => %{"hash" => "0x0000081232"}}
+    newer = %{"result" => %{"hash" => "0x0000126737"}}
+
+    # Cold backing remains nil.
+    CacheChain.put_async_invalidate(cc, key_cold, canonical)
+    assert BinaryLRU.get(BinaryLRU.handle(mem), key_cold) == canonical
+    assert Exqlite.LRU.get(Exqlite.LRU, key_cold) == nil
+
+    # Stale orphan in backing is deleted asynchronously while primary immediately serves canonical.
+    Exqlite.LRU.set(Exqlite.LRU, key_stale, orphan)
+    CacheChain.put_async_invalidate(cc, key_stale, canonical)
+    assert BinaryLRU.get(BinaryLRU.handle(mem), key_stale) == canonical
+    assert wait_until(fn -> Exqlite.LRU.get(Exqlite.LRU, key_stale) == nil end)
+
+    # Newer different value already in primary must not be clobbered.
+    Exqlite.LRU.set(Exqlite.LRU, key_newer, orphan)
+    CacheChain.put_async_invalidate(cc, key_newer, canonical)
+    BinaryLRU.put(BinaryLRU.handle(mem), key_newer, newer)
+    assert BinaryLRU.get(BinaryLRU.handle(mem), key_newer) == newer
+  end
+
+  defp wait_until(fun, timeout_ms \\ 1_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_until(fun, deadline)
+  end
+
+  defp do_wait_until(fun, deadline) do
+    if fun.() do
+      true
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        false
+      else
+        Process.sleep(10)
+        do_wait_until(fun, deadline)
+      end
+    end
+  end
 end

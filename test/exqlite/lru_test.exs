@@ -76,6 +76,25 @@ defmodule Exqlite.LRUTest do
     assert Exqlite.LRU.get(name, key) == nil
   end
 
+  test "set/3 refreshes lastAccess when existing row is older than 3600 seconds", %{name: name} do
+    key = {Chains.Diode, "eth_getBlockByNumber", ["0xb7cfa2", false]}
+    value = %{"result" => %{"hash" => "0x0000081232"}}
+
+    Exqlite.LRU.set(name, key, value)
+    conn = :sys.get_state(name).conn
+    encoded_key = :erlang.term_to_binary(key)
+    stale_ts = Exqlite.LRU.now() - 4_000
+
+    {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, "UPDATE cache SET lastAccess = ?1 WHERE key = ?2")
+    :ok = Exqlite.Sqlite3.bind(stmt, [stale_ts, encoded_key])
+    :done = Exqlite.Sqlite3.step(conn, stmt)
+    :ok = Exqlite.Sqlite3.release(conn, stmt)
+
+    changes_before = total_changes(name)
+    Exqlite.LRU.set(name, key, value)
+    assert total_changes(name) == changes_before + 1
+  end
+
   defp total_changes(name) do
     conn = :sys.get_state(name).conn
     {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, "SELECT total_changes()")

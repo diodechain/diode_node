@@ -44,6 +44,16 @@ defmodule BinaryLRU do
     value
   end
 
+  def put_if_absent(%Handle{} = handle, key, value) when is_binary(value) do
+    do_put_if_absent(handle, key, <<0>> <> value)
+    value
+  end
+
+  def put_if_absent(%Handle{} = handle, key, value) do
+    do_put_if_absent(handle, key, <<1>> <> :erlang.term_to_binary(value))
+    value
+  end
+
   def delete(%Handle{pid: pid}, key) do
     GenServerDbg.call(pid, {:delete, hash_key(key)})
   end
@@ -247,6 +257,16 @@ defmodule BinaryLRU do
 
       false ->
         GenServerDbg.call(pid, {:replace, hashed_key, seq, data})
+    end
+  end
+
+  defp do_put_if_absent(%Handle{pid: pid, ets_table: ets_table}, key, value) do
+    hashed_key = hash_key(key)
+    seq = :erlang.unique_integer([:monotonic])
+    data = :zlib.zip(value)
+
+    if :ets.insert_new(ets_table, {hashed_key, seq, data, false}) do
+      GenServer.cast(pid, {:put, hashed_key, seq, byte_size(data)})
     end
   end
 end

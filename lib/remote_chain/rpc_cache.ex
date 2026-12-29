@@ -526,13 +526,13 @@ defmodule RemoteChain.RPCCache do
 
               %CacheChain{cc | a: RemoteChain.Cache.delete(cc.a, key)}
               |> tap(fn _ ->
-                spawn(fn ->
+                CacheChain.Invalidator.enqueue({:mismatch, key}, fn ->
                   delete_mismatched_backing(cc, key, parent_hash, parent_block_number, with_tx)
                 end)
               end)
 
             nil ->
-              spawn(fn ->
+              CacheChain.Invalidator.enqueue({:mismatch, key}, fn ->
                 delete_mismatched_backing(cc, key, parent_hash, parent_block_number, with_tx)
               end)
 
@@ -593,10 +593,13 @@ defmodule RemoteChain.RPCCache do
             :ok
         end
       end)
+    rescue
+      ArgumentError -> :ok
     catch
       :exit, {:noproc, _} -> :ok
       :exit, {:normal, _} -> :ok
       :exit, {:shutdown, _} -> :ok
+      :exit, {{:shutdown, _}, _} -> :ok
     end
   end
 

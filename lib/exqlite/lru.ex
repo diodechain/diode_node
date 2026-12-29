@@ -5,6 +5,7 @@ defmodule Exqlite.LRU do
   use GenServer
 
   defstruct conn: nil, statements: %{}, max_items: 1_000_000, file_path: nil
+  @max_pooled_statements 16
 
   def start_link(opts \\ []) do
     {file_path, _opts} = Keyword.pop!(opts, :file_path)
@@ -177,10 +178,15 @@ defmodule Exqlite.LRU do
   end
 
   def handle_cast({:release, method, stmt}, state) do
+    rest = Map.fetch!(state.statements, method)
+
     statements =
-      Map.update!(state.statements, method, fn
-        rest -> [stmt | rest]
-      end)
+      if length(rest) < @max_pooled_statements do
+        Map.put(state.statements, method, [stmt | rest])
+      else
+        _ = Exqlite.Sqlite3.release(state.conn, stmt)
+        state.statements
+      end
 
     {:noreply, %{state | statements: statements}}
   end

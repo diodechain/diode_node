@@ -277,4 +277,14 @@ defmodule BinaryLRUTest do
     assert BinaryLRU.size(lru) == 1
     assert BinaryLRU.memory_size(lru) == after_size
   end
+
+  test "put_if_absent/3 inserts on miss and does not overwrite existing key" do
+    lru = BinaryLRU.new(:test_put_if_absent, 1_000)
+
+    assert BinaryLRU.put_if_absent(lru, "k", "first") == "first"
+    assert BinaryLRU.get(lru, "k") == "first"
+
+    assert BinaryLRU.put_if_absent(lru, "k", "second") == "second"
+    assert BinaryLRU.get(lru, "k") == "first"
+  end
 end

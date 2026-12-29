@@ -21,20 +21,14 @@ defmodule CacheChain do
   def put_async_invalidate(%CacheChain{} = cache, key, value) do
     a = RemoteChain.Cache.put(cache.a, key, value)
 
-    spawn(fn ->
-      try do
-        LocalLock.run({__MODULE__, key}, fn ->
-          case RemoteChain.Cache.get(cache.a, key) do
-            nil -> invalidate_backing(cache.b, key, value)
-            ^value -> invalidate_backing(cache.b, key, value)
-            _other -> :ok
-          end
-        end)
-      catch
-        :exit, {:noproc, _} -> :ok
-        :exit, {:normal, _} -> :ok
-        :exit, {:shutdown, _} -> :ok
-      end
+    CacheChain.Invalidator.enqueue({:put, key}, fn ->
+      LocalLock.run({__MODULE__, key}, fn ->
+        case RemoteChain.Cache.get(cache.a, key) do
+          nil -> invalidate_backing(cache.b, key, value)
+          ^value -> invalidate_backing(cache.b, key, value)
+          _other -> :ok
+        end
+      end)
     end)
 
     %CacheChain{cache | a: a}
@@ -71,7 +65,10 @@ defmodule CacheChain do
           value = RemoteChain.Cache.get(cache.b, key)
 
           if value != nil do
-            RemoteChain.Cache.put(cache.a, key, value)
+            case cache.a do
+              %BinaryLRU.Handle{} -> BinaryLRU.put_if_absent(cache.a, key, value)
+              other -> RemoteChain.Cache.put(other, key, value)
+            end
           end
 
           value
@@ -92,5 +89,85 @@ defmodule CacheChain do
           b: RemoteChain.Cache.delete(cache.b, key)
       }
     end)
+  end
+end
+
+defmodule CacheChain.Invalidator do
+  @moduledoc false
+  use GenServer
+
+  def start_link(_opts \\ []) do
+    GenServer.start_link(__MODULE__, [], name: __MODULE__, hibernate_after: 5_000)
+  end
+
+  def enqueue(job_key, fun) when is_function(fun, 0) do
+    ensure_started()
+    GenServer.cast(__MODULE__, {:enqueue, job_key, fun})
+  end
+
+  defp ensure_started do
+    case Process.whereis(__MODULE__) do
+      nil ->
+        case GenServer.start(__MODULE__, [], name: __MODULE__, hibernate_after: 5_000) do
+          {:ok, _pid} -> :ok
+          {:error, {:already_started, _pid}} -> :ok
+        end
+
+      _pid ->
+        :ok
+    end
+  end
+
+  @impl GenServer
+  def init([]) do
+    {:ok, %{pending: %{}, scheduled?: false}}
+  end
+
+  @impl GenServer
+  def handle_cast({:enqueue, job_key, fun}, state) do
+    pending = Map.put(state.pending, job_key, fun)
+
+    scheduled? =
+      if state.scheduled? do
+        true
+      else
+        send(self(), :drain)
+        true
+      end
+
+    {:noreply, %{state | pending: pending, scheduled?: scheduled?}}
+  end
+
+  @impl GenServer
+  def handle_info(:drain, state) do
+    case Enum.take(state.pending, 1) do
+      [{job_key, fun}] ->
+        pending = Map.delete(state.pending, job_key)
+        run_safely(fun)
+
+        scheduled? =
+          if map_size(pending) > 0 do
+            send(self(), :drain)
+            true
+          else
+            false
+          end
+
+        {:noreply, %{state | pending: pending, scheduled?: scheduled?}}
+
+      [] ->
+        {:noreply, %{state | scheduled?: false}}
+    end
+  end
+
+  defp run_safely(fun) do
+    fun.()
+  rescue
+    ArgumentError -> :ok
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
   end
 end
